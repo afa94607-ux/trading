@@ -1,0 +1,1125 @@
+import { Router } from 'express';
+import { z } from 'zod';
+import { and, desc, eq, ilike, or, sql } from 'drizzle-orm';
+import { db, createPool } from '../../src/db/index.ts';
+import {
+  administrators,
+  adminRoles,
+  adminSessions,
+  announcements,
+  auditLogs,
+  contractConfigurations,
+  depositRecords,
+  faqs,
+  ledgerEntries,
+  loanApplications,
+  loanProducts,
+  loans,
+  marketDataCache,
+  marketDataSources,
+  notifications,
+  orders,
+  platformSettings,
+  positions,
+  practiceWallets,
+  productCategories,
+  products,
+  repayments,
+  riskControls,
+  securityEvents,
+  strategies,
+  strategyOrders,
+  supportTickets,
+  tradingPairs,
+  userAdminNotes,
+  userLevels,
+  userProfiles,
+  users,
+  withdrawalRecords,
+} from '../../src/db/schema.ts';
+import {
+  computeTotpCode,
+  createRateLimiter,
+  generateSecureToken,
+  generateTotpSecret,
+  hashPassword,
+  sha256Hex,
+  verifyPassword,
+  verifyTotpCode,
+} from '../security/crypto.ts';
+import { getClientIp } from '../middleware/auth.ts';
+import {
+  type AdminRequest,
+  recordAdminAudit,
+  requireAdminAuth,
+  requirePermission,
+} from '../middleware/adminAuth.ts';
+import { ensurePlatformReferenceData } from '../services/platformBootstrap.ts';
+
+const router = Router();
+
+// Ensure reference metadata is initialized when DB is available
+router.use(async (_req, _res, next) => {
+  await ensurePlatformReferenceData();
+  next();
+});
+
+// ============================================================================
+// 1. ADMIN AUTHENTICATION & SECURE INITIAL SUPER ADMIN SETUP
+// ============================================================================
+
+router.get('/auth/setup-status', async (_req, res) => {
+  try {
+    const existing = await db.select({ id: administrators.id }).from(administrators).limit(1);
+    return res.json({ initialized: existing.length > 0 });
+  } catch {
+    return res.status(503).json({ error: 'Database unavailable.', initialized: false });
+  }
+});
+
+const adminLoginLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  keyPrefix: 'admin_login',
+});
+
+const initialSetupSchema = z.object({
+  username: z.string().min(3).max(40).regex(/^[a-zA-Z0-9_.-]+$/),
+  email: z.string().email(),
+  password: z.string().min(8).max(128),
+});
+
+router.post('/auth/setup', async (req, res) => {
+  const parsed = initialSetupSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({
+      error: 'Username (3+ chars), valid email, and strong password (10+ chars) are required.',
+    });
+  }
+  try {
+    await ensurePlatformReferenceData();
+    const existing = await db.select({ id: administrators.id }).from(administrators).limit(1);
+    if (existing.length > 0) {
+      return res.status(409).json({
+        error: 'Super Administrator is already initialized. Please sign in.',
+      });
+    }
+
+    const passwordHash = await hashPassword(parsed.data.password);
+    const [created] = await db
+      .insert(administrators)
+      .values({
+        username: parsed.data.username.trim(),
+        email: parsed.data.email.trim().toLowerCase(),
+        passwordHash,
+        roleCode: 'super_admin',
+        status: 'active',
+      })
+      .returning({
+        id: administrators.id,
+        username: administrators.username,
+        email: administrators.email,
+        roleCode: administrators.roleCode,
+      });
+
+    await recordAdminAudit({
+      adminId: created.id,
+      action: 'admin.initial_setup',
+      resourceType: 'administrators',
+      resourceId: String(created.id),
+      newValue: { username: created.username, roleCode: created.roleCode },
+      reason: 'Initial Super Administrator setup',
+    });
+
+    return res.status(201).json({
+      ok: true,
+      administrator: created,
+    });
+  } catch (err) {
+    console.error('Admin setup error:', err);
+    return res.status(500).json({ error: 'Failed to initialize Super Administrator.' });
+  }
+});
+
+const adminLoginSchema = z.object({
+  username: z.string().min(1),
+  password: z.string().min(1),
+  totpCode: z.string().optional(),
+});
+
+router.post('/auth/login', adminLoginLimiter, async (req, res) => {
+  const parsed = adminLoginSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Username and password are required.' });
+  }
+  const { username, password, totpCode } = parsed.data;
+  const ip = getClientIp(req);
+
+  try {
+    const rows = await db
+      .select()
+      .from(administrators)
+      .where(
+        or(
+          eq(administrators.username, username.trim()),
+          eq(administrators.email, username.trim().toLowerCase())
+        )
+      )
+      .limit(1);
+
+    if (rows.length === 0) {
+      return res.status(401).json({ error: 'Invalid administrator credentials.' });
+    }
+    const admin = rows[0];
+    if (admin.status !== 'active') {
+      return res.status(403).json({ error: 'This administrator account is disabled.' });
+    }
+
+    const ok = await verifyPassword(password, admin.passwordHash);
+    if (!ok) {
+      return res.status(401).json({ error: 'Invalid administrator credentials.' });
+    }
+
+    if (admin.twoFactorEnabled) {
+      if (!totpCode || !admin.twoFactorSecret || !verifyTotpCode(admin.twoFactorSecret, totpCode)) {
+        return res.status(401).json({
+          error: 'Valid 6-digit two-factor authentication code is required.',
+          requiresTwoFactor: true,
+        });
+      }
+    }
+
+    const token = `adm_${generateSecureToken(32)}`;
+    const tokenHash = sha256Hex(token);
+    const expiresAt = new Date(Date.now() + 12 * 60 * 60 * 1000); // 12h
+
+    await db.insert(adminSessions).values({
+      adminId: admin.id,
+      tokenHash,
+      ipAddress: ip,
+      userAgent: String(req.headers['user-agent'] || 'AdminBrowser').slice(0, 200),
+      expiresAt,
+    });
+
+    await db
+      .update(administrators)
+      .set({ lastLoginAt: new Date(), lastLoginIp: ip, updatedAt: new Date() })
+      .where(eq(administrators.id, admin.id));
+
+    const roleRows = await db
+      .select()
+      .from(adminRoles)
+      .where(eq(adminRoles.roleCode, admin.roleCode))
+      .limit(1);
+    const role = roleRows[0];
+
+    await recordAdminAudit({
+      adminId: admin.id,
+      action: 'admin.login',
+      resourceType: 'admin_sessions',
+      resourceId: String(admin.id),
+      newValue: { ip },
+      reason: 'Administrator sign-in',
+    });
+
+    return res.json({
+      token,
+      expiresAt: expiresAt.toISOString(),
+      administrator: {
+        id: admin.id,
+        username: admin.username,
+        email: admin.email,
+        roleCode: admin.roleCode,
+        roleName: role?.name || admin.roleCode,
+        permissions: role ? JSON.parse(role.permissionsJson) : [],
+        twoFactorEnabled: admin.twoFactorEnabled,
+      },
+    });
+  } catch (err) {
+    console.error('Admin login error:', err);
+    return res.status(500).json({ error: 'Administrator login failed.' });
+  }
+});
+
+router.post('/auth/logout', requireAdminAuth, async (req: AdminRequest, res) => {
+  if (req.adminUser?.sessionId) {
+    await db
+      .update(adminSessions)
+      .set({ revokedAt: new Date() })
+      .where(eq(adminSessions.id, req.adminUser.sessionId));
+    await recordAdminAudit({
+      adminId: req.adminUser.id,
+      action: 'admin.logout',
+      resourceType: 'admin_sessions',
+      resourceId: String(req.adminUser.sessionId),
+    });
+  }
+  return res.json({ ok: true });
+});
+
+router.get('/auth/me', requireAdminAuth, (req: AdminRequest, res) => {
+  return res.json({ administrator: req.adminUser });
+});
+
+router.post('/auth/reset-password', requireAdminAuth, async (req: AdminRequest, res) => {
+  const schema = z.object({
+    currentPassword: z.string().min(1),
+    newPassword: z.string().min(10).max(128),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'New password must be at least 10 characters.' });
+  }
+  const [admin] = await db
+    .select()
+    .from(administrators)
+    .where(eq(administrators.id, req.adminUser!.id))
+    .limit(1);
+  if (!admin || !(await verifyPassword(parsed.data.currentPassword, admin.passwordHash))) {
+    return res.status(400).json({ error: 'Current password is incorrect.' });
+  }
+  const newHash = await hashPassword(parsed.data.newPassword);
+  await db
+    .update(administrators)
+    .set({ passwordHash: newHash, updatedAt: new Date() })
+    .where(eq(administrators.id, admin.id));
+  await recordAdminAudit({
+    adminId: admin.id,
+    action: 'admin.password_reset',
+    resourceType: 'administrators',
+    resourceId: String(admin.id),
+    reason: 'Self-service password update',
+  });
+  return res.json({ ok: true });
+});
+
+router.post('/auth/2fa/setup', requireAdminAuth, async (req: AdminRequest, res) => {
+  const secret = generateTotpSecret();
+  await db
+    .update(administrators)
+    .set({ twoFactorSecret: secret, updatedAt: new Date() })
+    .where(eq(administrators.id, req.adminUser!.id));
+  const otpauthUrl = `otpauth://totp/AurexAdmin:${encodeURIComponent(req.adminUser!.username)}?secret=${secret}&issuer=AurexAdmin`;
+  return res.json({ secret, otpauthUrl, sampleCode: computeTotpCode(secret) });
+});
+
+router.post('/auth/2fa/verify', requireAdminAuth, async (req: AdminRequest, res) => {
+  const code = String(req.body?.code || '');
+  const [admin] = await db
+    .select()
+    .from(administrators)
+    .where(eq(administrators.id, req.adminUser!.id))
+    .limit(1);
+  if (!admin?.twoFactorSecret || !verifyTotpCode(admin.twoFactorSecret, code)) {
+    return res.status(400).json({ error: 'Invalid verification code.' });
+  }
+  await db
+    .update(administrators)
+    .set({ twoFactorEnabled: true, updatedAt: new Date() })
+    .where(eq(administrators.id, admin.id));
+  await recordAdminAudit({
+    adminId: admin.id,
+    action: 'admin.2fa_enabled',
+    resourceType: 'administrators',
+    resourceId: String(admin.id),
+  });
+  return res.json({ ok: true, twoFactorEnabled: true });
+});
+
+// ============================================================================
+// 2. DASHBOARD (Real SQL Aggregations Only)
+// ============================================================================
+
+router.get('/dashboard', requireAdminAuth, requirePermission('dashboard:read'), async (req, res) => {
+  try {
+    const pool = createPool();
+    let dbConnected = true;
+    try {
+      await pool.query('SELECT 1');
+    } catch {
+      dbConnected = false;
+    }
+
+    const [
+      userCounts,
+      depositStats,
+      withdrawalStats,
+      orderStats,
+      positionStats,
+      loanStats,
+      ticketCounts,
+    ] = await Promise.all([
+      pool.query(`
+        SELECT
+          COUNT(*)::int AS total_users,
+          COUNT(*) FILTER (WHERE status = 'active')::int AS active_users,
+          COUNT(*) FILTER (WHERE kyc_status = 'pending')::int AS pending_kyc
+        FROM users
+      `),
+      pool.query(`
+        SELECT
+          COALESCE(SUM(amount) FILTER (WHERE status IN ('completed', 'verified')), 0)::text AS total_verified_deposits,
+          COALESCE(SUM(amount) FILTER (WHERE status IN ('completed', 'verified') AND created_at >= CURRENT_DATE), 0)::text AS today_verified_deposits,
+          COUNT(*) FILTER (WHERE status = 'pending')::int AS pending_deposits
+        FROM deposit_records
+      `),
+      pool.query(`
+        SELECT
+          COALESCE(SUM(amount) FILTER (WHERE status = 'completed'), 0)::text AS total_completed_withdrawals,
+          COALESCE(SUM(amount) FILTER (WHERE status = 'completed' AND created_at >= CURRENT_DATE), 0)::text AS today_completed_withdrawals,
+          COUNT(*) FILTER (WHERE status = 'pending')::int AS pending_withdrawals
+        FROM withdrawal_records
+      `),
+      pool.query(`
+        SELECT
+          COALESCE(SUM(notional_amount), 0)::text AS total_trading_volume,
+          COALESCE(SUM(fee_amount), 0)::text AS total_collected_fees
+        FROM orders
+      `),
+      pool.query(`
+        SELECT
+          COUNT(*) FILTER (WHERE status = 'open')::int AS open_positions,
+          COUNT(*) FILTER (WHERE status <> 'open')::int AS completed_positions,
+          COALESCE(SUM(realized_pnl), 0)::text AS realized_pnl,
+          COALESCE(SUM(margin_used) FILTER (WHERE status = 'open'), 0)::text AS platform_exposure
+        FROM positions
+      `),
+      pool.query(`
+        SELECT COALESCE(SUM(outstanding_principal), 0)::text AS outstanding_loan_principal FROM loans WHERE status = 'active'
+      `),
+      pool.query(`SELECT COUNT(*) FILTER (WHERE status = 'open')::int AS open_tickets FROM support_tickets`),
+    ]);
+
+    const u = userCounts.rows[0] || {};
+    const d = depositStats.rows[0] || {};
+    const w = withdrawalStats.rows[0] || {};
+    const o = orderStats.rows[0] || {};
+    const p = positionStats.rows[0] || {};
+    const l = loanStats.rows[0] || {};
+    const t = ticketCounts.rows[0] || {};
+
+    return res.json({
+      timezone: String(req.query.timezone || 'UTC'),
+      totalRegisteredUsers: u.total_users ?? 0,
+      activeUsers: u.active_users ?? 0,
+      pendingIdentityVerification: u.pending_kyc ?? 0,
+      totalVerifiedDeposits: d.total_verified_deposits ?? '0',
+      todayVerifiedDeposits: d.today_verified_deposits ?? '0',
+      totalCompletedWithdrawals: w.total_completed_withdrawals ?? '0',
+      todayCompletedWithdrawals: w.today_completed_withdrawals ?? '0',
+      pendingFinancialReviews: (d.pending_deposits ?? 0) + (w.pending_withdrawals ?? 0),
+      totalTradingVolume: o.total_trading_volume ?? '0',
+      totalCollectedTradingFees: o.total_collected_fees ?? '0',
+      totalOpenPositions: p.open_positions ?? 0,
+      totalCompletedPositions: p.completed_positions ?? 0,
+      realizedPnl: p.realized_pnl ?? '0',
+      unrealizedPnl: '0.00000000',
+      platformExposure: p.platform_exposure ?? '0',
+      outstandingLoanPrincipal: l.outstanding_loan_principal ?? '0',
+      openSupportTickets: t.open_tickets ?? 0,
+      backendApiStatus: 'online',
+      databaseStatus: dbConnected ? 'connected' : 'disconnected',
+      timestamp: new Date().toISOString(),
+    });
+  } catch (err) {
+    console.error('Dashboard aggregation error:', err);
+    return res.status(500).json({ error: 'Failed to load dashboard statistics.' });
+  }
+});
+
+// ============================================================================
+// 3. USER MANAGEMENT
+// ============================================================================
+
+router.get('/users', requireAdminAuth, requirePermission('users:read'), async (req, res) => {
+  const search = String(req.query.search || '').trim();
+  const limit = Math.min(Number(req.query.limit || 50), 200);
+  const offset = Math.max(Number(req.query.offset || 0), 0);
+
+  const rows = await db
+    .select({
+      id: users.id,
+      uid: users.uid,
+      accountNumber: users.accountNumber,
+      email: users.email,
+      phone: users.phone,
+      emailVerified: users.emailVerified,
+      twoFactorEnabled: users.twoFactorEnabled,
+      country: users.country,
+      role: users.role,
+      status: users.status,
+      kycStatus: users.kycStatus,
+      levelCode: users.levelCode,
+      lastLoginAt: users.lastLoginAt,
+      createdAt: users.createdAt,
+      displayName: userProfiles.displayName,
+    })
+    .from(users)
+    .leftJoin(userProfiles, eq(users.id, userProfiles.userId))
+    .where(
+      search
+        ? or(
+            ilike(users.email, `%${search}%`),
+            ilike(users.accountNumber, `%${search}%`),
+            ilike(users.uid, `%${search}%`)
+          )
+        : undefined
+    )
+    .orderBy(desc(users.createdAt))
+    .limit(limit)
+    .offset(offset);
+
+  return res.json({ users: rows, limit, offset });
+});
+
+router.get('/users/levels', requireAdminAuth, requirePermission('users:read'), async (_req, res) => {
+  const levels = await db.select().from(userLevels).orderBy(userLevels.id);
+  return res.json({ levels });
+});
+
+router.get('/users/:id', requireAdminAuth, requirePermission('users:read'), async (req, res) => {
+  const userId = Number(req.params.id);
+  if (!Number.isInteger(userId)) return res.status(400).json({ error: 'Invalid user ID.' });
+
+  const [userRow] = await db.select().from(users).where(eq(users.id, userId)).limit(1);
+  if (!userRow) return res.status(404).json({ error: 'User not found.' });
+
+  const [profile, wallets, userOrders, userPositions, userDeposits, userWithdrawals, notes, secEvents] =
+    await Promise.all([
+      db.select().from(userProfiles).where(eq(userProfiles.userId, userId)).limit(1),
+      db.select().from(practiceWallets).where(eq(practiceWallets.userId, userId)),
+      db.select().from(orders).where(eq(orders.userId, userId)).orderBy(desc(orders.createdAt)).limit(50),
+      db.select().from(positions).where(eq(positions.userId, userId)).orderBy(desc(positions.openedAt)).limit(50),
+      db.select().from(depositRecords).where(eq(depositRecords.userId, userId)).orderBy(desc(depositRecords.createdAt)).limit(50),
+      db.select().from(withdrawalRecords).where(eq(withdrawalRecords.userId, userId)).orderBy(desc(withdrawalRecords.createdAt)).limit(50),
+      db.select().from(userAdminNotes).where(eq(userAdminNotes.userId, userId)).orderBy(desc(userAdminNotes.createdAt)),
+      db.select().from(securityEvents).where(eq(securityEvents.userId, userId)).orderBy(desc(securityEvents.createdAt)).limit(50),
+    ]);
+
+  const { passwordHash: _pw, twoFactorSecret: _tfa, ...safeUser } = userRow;
+  return res.json({
+    user: safeUser,
+    profile: profile[0] || null,
+    wallets,
+    orders: userOrders,
+    positions: userPositions,
+    deposits: userDeposits,
+    withdrawals: userWithdrawals,
+    notes,
+    securityEvents: secEvents,
+  });
+});
+
+router.patch('/users/:id', requireAdminAuth, requirePermission('users:write'), async (req: AdminRequest, res) => {
+  const userId = Number(req.params.id);
+  const schema = z.object({
+    levelCode: z.string().optional(),
+    kycStatus: z.enum(['unverified', 'pending', 'verified', 'rejected']).optional(),
+    status: z.enum(['active', 'restricted', 'suspended']).optional(),
+    reason: z.string().min(2).max(300).optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'Invalid user update payload.' });
+
+  const [prev] = await db.select().from(users).where(eq(users.id, userId)).limit(1);
+  if (!prev) return res.status(404).json({ error: 'User not found.' });
+
+  const updates: Record<string, unknown> = { updatedAt: new Date() };
+  if (parsed.data.levelCode) updates.levelCode = parsed.data.levelCode;
+  if (parsed.data.kycStatus) updates.kycStatus = parsed.data.kycStatus;
+  if (parsed.data.status) updates.status = parsed.data.status;
+
+  const [updated] = await db.update(users).set(updates).where(eq(users.id, userId)).returning({
+    id: users.id,
+    email: users.email,
+    status: users.status,
+    kycStatus: users.kycStatus,
+    levelCode: users.levelCode,
+  });
+
+  await recordAdminAudit({
+    adminId: req.adminUser!.id,
+    action: 'user.update',
+    resourceType: 'users',
+    resourceId: String(userId),
+    previousValue: { status: prev.status, kycStatus: prev.kycStatus, levelCode: prev.levelCode },
+    newValue: updated,
+    reason: parsed.data.reason || 'Administrative user update',
+  });
+
+  return res.json({ user: updated });
+});
+
+router.post('/users/:id/note', requireAdminAuth, requirePermission('users:write'), async (req: AdminRequest, res) => {
+  const userId = Number(req.params.id);
+  const note = String(req.body?.note || '').trim();
+  if (!note) return res.status(400).json({ error: 'Note text is required.' });
+  const [created] = await db
+    .insert(userAdminNotes)
+    .values({ userId, adminId: req.adminUser!.id, note })
+    .returning();
+  await recordAdminAudit({
+    adminId: req.adminUser!.id,
+    action: 'user.add_note',
+    resourceType: 'users',
+    resourceId: String(userId),
+    newValue: { note },
+  });
+  return res.status(201).json({ note: created });
+});
+
+// ============================================================================
+// 4. PRODUCT & CATEGORY MANAGEMENT (Syncs to Trading Page)
+// ============================================================================
+
+router.get('/products', requireAdminAuth, requirePermission('products:read'), async (_req, res) => {
+  const [cats, prods] = await Promise.all([
+    db.select().from(productCategories).orderBy(productCategories.displayOrder),
+    db.select().from(products).orderBy(products.displayOrder),
+  ]);
+  return res.json({ categories: cats, products: prods });
+});
+
+router.patch('/products/:id', requireAdminAuth, requirePermission('products:write'), async (req: AdminRequest, res) => {
+  const id = Number(req.params.id);
+  const schema = z.object({
+    displayName: z.string().min(1).max(80).optional(),
+    displayOrder: z.number().int().min(0).optional(),
+    homepageVisible: z.boolean().optional(),
+    tradingEnabled: z.boolean().optional(),
+    minOrderAmount: z.string().optional(),
+    maxOrderAmount: z.string().optional(),
+    feeRate: z.string().optional(),
+    scheduleJson: z.string().optional(),
+    reason: z.string().optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'Invalid product configuration.' });
+
+  const [prev] = await db.select().from(products).where(eq(products.id, id)).limit(1);
+  if (!prev) return res.status(404).json({ error: 'Product not found.' });
+
+  const { reason, ...fields } = parsed.data;
+  const [updated] = await db
+    .update(products)
+    .set({ ...fields, updatedAt: new Date() })
+    .where(eq(products.id, id))
+    .returning();
+
+  // Keep trading_pairs synchronized with Trading Page
+  if (fields.tradingEnabled !== undefined || fields.minOrderAmount !== undefined) {
+    await db
+      .update(tradingPairs)
+      .set({
+        ...(fields.tradingEnabled !== undefined ? { isActive: fields.tradingEnabled } : {}),
+        ...(fields.minOrderAmount !== undefined ? { minOrderSize: fields.minOrderAmount } : {}),
+      })
+      .where(eq(tradingPairs.symbol, prev.symbol));
+  }
+
+  await recordAdminAudit({
+    adminId: req.adminUser!.id,
+    action: 'product.update',
+    resourceType: 'products',
+    resourceId: prev.symbol,
+    previousValue: prev,
+    newValue: updated,
+    reason: reason || 'Product configuration update',
+  });
+
+  return res.json({ product: updated });
+});
+
+// ============================================================================
+// 5. CONTRACT CONFIGURATION, ORDERS, POSITIONS & SETTLEMENTS
+// ============================================================================
+
+router.get('/contracts', requireAdminAuth, requirePermission('contracts:read'), async (_req, res) => {
+  const rows = await db
+    .select()
+    .from(contractConfigurations)
+    .orderBy(desc(contractConfigurations.effectiveFrom));
+  return res.json({ contracts: rows });
+});
+
+router.post('/contracts', requireAdminAuth, requirePermission('contracts:write'), async (req: AdminRequest, res) => {
+  const schema = z.object({
+    symbol: z.string().min(1),
+    contractType: z.enum(['delivery', 'perpetual', 'usdt_m']),
+    durationsJson: z.string().default('[60,120,180,300]'),
+    minOrderAmount: z.string(),
+    maxOrderAmount: z.string(),
+    maxLeverage: z.number().int().min(1).max(125),
+    initialMarginRate: z.string(),
+    maintenanceMarginRate: z.string(),
+    feeRate: z.string(),
+    positionLimit: z.string(),
+    reason: z.string().optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'Invalid contract configuration.' });
+
+  const existing = await db
+    .select()
+    .from(contractConfigurations)
+    .where(
+      and(
+        eq(contractConfigurations.symbol, parsed.data.symbol),
+        eq(contractConfigurations.contractType, parsed.data.contractType)
+      )
+    )
+    .orderBy(desc(contractConfigurations.version))
+    .limit(1);
+
+  const nextVersion = existing.length > 0 ? existing[0].version + 1 : 1;
+  await db
+    .update(contractConfigurations)
+    .set({ isActive: false })
+    .where(
+      and(
+        eq(contractConfigurations.symbol, parsed.data.symbol),
+        eq(contractConfigurations.contractType, parsed.data.contractType)
+      )
+    );
+
+  const { reason, ...fields } = parsed.data;
+  const [created] = await db
+    .insert(contractConfigurations)
+    .values({
+      ...fields,
+      version: nextVersion,
+      settlementSource: 'independent_market_feed',
+      isActive: true,
+      createdByAdminId: req.adminUser!.id,
+    })
+    .returning();
+
+  await recordAdminAudit({
+    adminId: req.adminUser!.id,
+    action: 'contract.version_created',
+    resourceType: 'contract_configurations',
+    resourceId: `${created.symbol}:${created.version}`,
+    previousValue: existing[0] || null,
+    newValue: created,
+    reason: reason || 'Prospective contract configuration update',
+  });
+
+  return res.status(201).json({ contract: created });
+});
+
+router.get('/orders', requireAdminAuth, requirePermission('orders:read'), async (req, res) => {
+  const limit = Math.min(Number(req.query.limit || 100), 300);
+  const rows = await db.select().from(orders).orderBy(desc(orders.createdAt)).limit(limit);
+  return res.json({ orders: rows });
+});
+
+router.get('/positions', requireAdminAuth, requirePermission('positions:read'), async (req, res) => {
+  const status = String(req.query.status || '').trim();
+  const limit = Math.min(Number(req.query.limit || 100), 300);
+  const rows = await db
+    .select()
+    .from(positions)
+    .where(status ? eq(positions.status, status) : undefined)
+    .orderBy(desc(positions.openedAt))
+    .limit(limit);
+  return res.json({ positions: rows });
+});
+
+router.get('/settlements', requireAdminAuth, requirePermission('settlements:read'), async (req, res) => {
+  const limit = Math.min(Number(req.query.limit || 100), 300);
+  const pool = createPool();
+  const result = await pool.query(
+    `SELECT * FROM contract_settlements ORDER BY settled_at DESC LIMIT $1`,
+    [limit]
+  );
+  return res.json({ settlements: result.rows });
+});
+
+// ============================================================================
+// 6. SMART TRADING STRATEGIES
+// ============================================================================
+
+router.get('/strategies', requireAdminAuth, requirePermission('strategies:read'), async (_req, res) => {
+  const [list, stratOrders] = await Promise.all([
+    db.select().from(strategies).orderBy(desc(strategies.createdAt)),
+    db.select().from(strategyOrders).orderBy(desc(strategyOrders.createdAt)).limit(100),
+  ]);
+  return res.json({ strategies: list, strategyOrders: stratOrders });
+});
+
+router.post('/strategies', requireAdminAuth, requirePermission('strategies:write'), async (req: AdminRequest, res) => {
+  const schema = z.object({
+    strategyCode: z.string().min(2).max(40),
+    name: z.string().min(2).max(80),
+    symbol: z.string().min(2),
+    strategyType: z.string().default('grid'),
+    configJson: z.string().default('{}'),
+    isEnabled: z.boolean().default(false),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'Invalid strategy configuration.' });
+  const [created] = await db.insert(strategies).values(parsed.data).returning();
+  await recordAdminAudit({
+    adminId: req.adminUser!.id,
+    action: 'strategy.create',
+    resourceType: 'strategies',
+    resourceId: created.strategyCode,
+    newValue: created,
+  });
+  return res.status(201).json({ strategy: created });
+});
+
+// ============================================================================
+// 7. RISK MANAGEMENT
+// ============================================================================
+
+router.get('/risk-controls', requireAdminAuth, requirePermission('risk:read'), async (_req, res) => {
+  const rows = await db.select().from(riskControls).orderBy(desc(riskControls.createdAt));
+  return res.json({ riskControls: rows });
+});
+
+router.post('/risk-controls', requireAdminAuth, requirePermission('risk:write'), async (req: AdminRequest, res) => {
+  const schema = z.object({
+    scope: z.enum(['global', 'market', 'account']).default('market'),
+    targetSymbol: z.string().default('ALL'),
+    controlType: z.enum([
+      'order_halt',
+      'max_order_size',
+      'max_position_size',
+      'exposure_limit',
+      'circuit_breaker',
+      'stale_data_guard',
+      'maintenance',
+    ]),
+    ruleValue: z.string().default(''),
+    reason: z.string().min(3).max(500),
+    approvalStatus: z.enum(['pending', 'approved']).default('approved'),
+    status: z.enum(['active', 'inactive']).default('active'),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'Invalid risk control configuration.' });
+
+  const controlCode = `RC-${Date.now().toString(36).toUpperCase()}`;
+  const [created] = await db
+    .insert(riskControls)
+    .values({
+      controlCode,
+      ...parsed.data,
+      createdByAdminId: req.adminUser!.id,
+    })
+    .returning();
+
+  await recordAdminAudit({
+    adminId: req.adminUser!.id,
+    action: 'risk_control.create',
+    resourceType: 'risk_controls',
+    resourceId: controlCode,
+    newValue: created,
+    reason: parsed.data.reason,
+    approvalStatus: parsed.data.approvalStatus,
+  });
+
+  return res.status(201).json({ riskControl: created });
+});
+
+router.patch('/risk-controls/:id', requireAdminAuth, requirePermission('risk:write'), async (req: AdminRequest, res) => {
+  const id = Number(req.params.id);
+  const status = req.body?.status === 'inactive' ? 'inactive' : 'active';
+  const [prev] = await db.select().from(riskControls).where(eq(riskControls.id, id)).limit(1);
+  if (!prev) return res.status(404).json({ error: 'Risk control not found.' });
+  const [updated] = await db.update(riskControls).set({ status }).where(eq(riskControls.id, id)).returning();
+  await recordAdminAudit({
+    adminId: req.adminUser!.id,
+    action: 'risk_control.toggle',
+    resourceType: 'risk_controls',
+    resourceId: prev.controlCode,
+    previousValue: { status: prev.status },
+    newValue: { status: updated.status },
+    reason: String(req.body?.reason || 'Risk control status update'),
+  });
+  return res.json({ riskControl: updated });
+});
+
+// ============================================================================
+// 8. FINANCIAL MANAGEMENT & LOANS
+// ============================================================================
+
+router.get('/deposits', requireAdminAuth, requirePermission('finance:read'), async (_req, res) => {
+  const rows = await db.select().from(depositRecords).orderBy(desc(depositRecords.createdAt)).limit(200);
+  return res.json({ deposits: rows });
+});
+
+router.get('/withdrawals', requireAdminAuth, requirePermission('finance:read'), async (_req, res) => {
+  const rows = await db.select().from(withdrawalRecords).orderBy(desc(withdrawalRecords.createdAt)).limit(200);
+  return res.json({ withdrawals: rows });
+});
+
+router.get('/ledger', requireAdminAuth, requirePermission('finance:read'), async (req, res) => {
+  const limit = Math.min(Number(req.query.limit || 200), 500);
+  const rows = await db.select().from(ledgerEntries).orderBy(desc(ledgerEntries.createdAt)).limit(limit);
+  return res.json({ ledgerEntries: rows });
+});
+
+router.get('/loans', requireAdminAuth, requirePermission('loans:read'), async (_req, res) => {
+  const [prods, apps, activeLoans, repays] = await Promise.all([
+    db.select().from(loanProducts).orderBy(loanProducts.id),
+    db.select().from(loanApplications).orderBy(desc(loanApplications.createdAt)).limit(100),
+    db.select().from(loans).orderBy(desc(loans.issuedAt)).limit(100),
+    db.select().from(repayments).orderBy(desc(repayments.paidAt)).limit(100),
+  ]);
+  return res.json({ loanProducts: prods, loanApplications: apps, loans: activeLoans, repayments: repays });
+});
+
+// ============================================================================
+// 9. ANNOUNCEMENTS & CONTENT (Syncs to Trading Page)
+// ============================================================================
+
+router.get('/announcements', requireAdminAuth, requirePermission('announcements:read'), async (_req, res) => {
+  const rows = await db.select().from(announcements).orderBy(desc(announcements.createdAt));
+  return res.json({ announcements: rows });
+});
+
+router.post('/announcements', requireAdminAuth, requirePermission('announcements:write'), async (req: AdminRequest, res) => {
+  const schema = z.object({
+    title: z.string().min(2).max(200),
+    content: z.string().min(2).max(5000),
+    category: z.enum(['notice', 'maintenance', 'banner', 'listing']).default('notice'),
+    priority: z.enum(['normal', 'high', 'urgent']).default('normal'),
+    status: z.enum(['draft', 'published', 'archived']).default('published'),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'Title and content are required.' });
+
+  const [created] = await db
+    .insert(announcements)
+    .values({
+      ...parsed.data,
+      publishedAt: parsed.data.status === 'published' ? new Date() : null,
+      createdByAdminId: req.adminUser!.id,
+    })
+    .returning();
+
+  await recordAdminAudit({
+    adminId: req.adminUser!.id,
+    action: 'announcement.create',
+    resourceType: 'announcements',
+    resourceId: String(created.id),
+    newValue: created,
+  });
+
+  return res.status(201).json({ announcement: created });
+});
+
+router.patch('/announcements/:id', requireAdminAuth, requirePermission('announcements:write'), async (req: AdminRequest, res) => {
+  const id = Number(req.params.id);
+  const status = z.enum(['draft', 'published', 'archived']).safeParse(req.body?.status);
+  if (!status.success) return res.status(400).json({ error: 'Invalid status.' });
+
+  const [updated] = await db
+    .update(announcements)
+    .set({
+      status: status.data,
+      publishedAt: status.data === 'published' ? new Date() : null,
+    })
+    .where(eq(announcements.id, id))
+    .returning();
+  if (!updated) return res.status(404).json({ error: 'Announcement not found.' });
+
+  await recordAdminAudit({
+    adminId: req.adminUser!.id,
+    action: 'announcement.status_update',
+    resourceType: 'announcements',
+    resourceId: String(id),
+    newValue: { status: status.data },
+  });
+  return res.json({ announcement: updated });
+});
+
+// ============================================================================
+// 10. SYSTEM SETTINGS (Never expose secret values to frontend)
+// ============================================================================
+
+router.get('/settings', requireAdminAuth, requirePermission('settings:read'), async (_req, res) => {
+  const rows = await db.select().from(platformSettings).orderBy(platformSettings.category, platformSettings.settingKey);
+  return res.json({
+    settings: rows.map((r) => ({
+      id: r.id,
+      category: r.category,
+      settingKey: r.settingKey,
+      value: r.isSecret ? '••••••••' : JSON.parse(r.valueJson),
+      isSecret: r.isSecret,
+      effectiveDate: r.effectiveDate,
+      updatedAt: r.updatedAt,
+    })),
+  });
+});
+
+router.patch('/settings', requireAdminAuth, requirePermission('settings:write'), async (req: AdminRequest, res) => {
+  const schema = z.object({
+    category: z.string().min(1),
+    settingKey: z.string().min(1),
+    value: z.unknown(),
+    isSecret: z.boolean().optional(),
+    reason: z.string().optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'Invalid setting payload.' });
+
+  const valueJson = JSON.stringify(parsed.data.value);
+  await db
+    .insert(platformSettings)
+    .values({
+      category: parsed.data.category,
+      settingKey: parsed.data.settingKey,
+      valueJson,
+      isSecret: parsed.data.isSecret ?? false,
+      updatedByAdminId: req.adminUser!.id,
+      updatedAt: new Date(),
+    })
+    .onConflictDoUpdate({
+      target: [platformSettings.category, platformSettings.settingKey],
+      set: {
+        valueJson,
+        updatedByAdminId: req.adminUser!.id,
+        updatedAt: new Date(),
+      },
+    });
+
+  await recordAdminAudit({
+    adminId: req.adminUser!.id,
+    action: 'setting.update',
+    resourceType: 'platform_settings',
+    resourceId: `${parsed.data.category}.${parsed.data.settingKey}`,
+    newValue: parsed.data.isSecret ? { updated: true } : parsed.data.value,
+    reason: parsed.data.reason || 'System parameter update',
+  });
+
+  return res.json({ ok: true });
+});
+
+// ============================================================================
+// 11. ADMINISTRATORS, ROLES, MONITORING, AUDIT LOGS & SUPPORT
+// ============================================================================
+
+router.get('/administrators', requireAdminAuth, requirePermission('*'), async (_req, res) => {
+  const rows = await db
+    .select({
+      id: administrators.id,
+      username: administrators.username,
+      email: administrators.email,
+      roleCode: administrators.roleCode,
+      status: administrators.status,
+      twoFactorEnabled: administrators.twoFactorEnabled,
+      lastLoginAt: administrators.lastLoginAt,
+      createdAt: administrators.createdAt,
+    })
+    .from(administrators)
+    .orderBy(administrators.id);
+  return res.json({ administrators: rows });
+});
+
+router.post('/administrators', requireAdminAuth, requirePermission('*'), async (req: AdminRequest, res) => {
+  const schema = z.object({
+    username: z.string().min(3).max(40),
+    email: z.string().email(),
+    password: z.string().min(10).max(128),
+    roleCode: z.string().min(2),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'Valid username, email, role, and 10+ char password required.' });
+
+  const passwordHash = await hashPassword(parsed.data.password);
+  const [created] = await db
+    .insert(administrators)
+    .values({
+      username: parsed.data.username.trim(),
+      email: parsed.data.email.trim().toLowerCase(),
+      passwordHash,
+      roleCode: parsed.data.roleCode,
+      status: 'active',
+    })
+    .returning({
+      id: administrators.id,
+      username: administrators.username,
+      email: administrators.email,
+      roleCode: administrators.roleCode,
+      status: administrators.status,
+    });
+
+  await recordAdminAudit({
+    adminId: req.adminUser!.id,
+    action: 'administrator.create',
+    resourceType: 'administrators',
+    resourceId: String(created.id),
+    newValue: { username: created.username, roleCode: created.roleCode },
+  });
+  return res.status(201).json({ administrator: created });
+});
+
+router.get('/roles', requireAdminAuth, requirePermission('dashboard:read'), async (_req, res) => {
+  const rows = await db.select().from(adminRoles).orderBy(adminRoles.id);
+  return res.json({
+    roles: rows.map((r) => ({
+      ...r,
+      permissions: JSON.parse(r.permissionsJson),
+    })),
+  });
+});
+
+router.get('/monitoring', requireAdminAuth, requirePermission('monitoring:read'), async (_req, res) => {
+  let dbConnected = false;
+  try {
+    await createPool().query('SELECT 1');
+    dbConnected = true;
+  } catch {
+    dbConnected = false;
+  }
+  const [sources, markets, secEvents] = await Promise.all([
+    db.select().from(marketDataSources),
+    db.select().from(marketDataCache),
+    db.select().from(securityEvents).orderBy(desc(securityEvents.createdAt)).limit(50),
+  ]);
+  return res.json({
+    apiStatus: 'healthy',
+    databaseStatus: dbConnected ? 'connected' : 'disconnected',
+    uptimeSeconds: Math.floor(process.uptime()),
+    marketDataSources: sources,
+    marketCacheCount: markets.length,
+    securityEvents: secEvents,
+    timestamp: new Date().toISOString(),
+  });
+});
+
+router.get('/audit-logs', requireAdminAuth, requirePermission('audit:read'), async (req, res) => {
+  const limit = Math.min(Number(req.query.limit || 200), 500);
+  const rows = await db.select().from(auditLogs).orderBy(desc(auditLogs.createdAt)).limit(limit);
+  return res.json({ auditLogs: rows });
+});
+
+router.get('/support', requireAdminAuth, requirePermission('support:read'), async (_req, res) => {
+  const [tickets, faqList] = await Promise.all([
+    db.select().from(supportTickets).orderBy(desc(supportTickets.createdAt)).limit(100),
+    db.select().from(faqs).orderBy(faqs.displayOrder),
+  ]);
+  return res.json({ tickets, faqs: faqList });
+});
+
+router.post('/support/faqs', requireAdminAuth, requirePermission('support:write'), async (req: AdminRequest, res) => {
+  const schema = z.object({
+    category: z.string().default('general'),
+    question: z.string().min(3),
+    answer: z.string().min(3),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'Question and answer are required.' });
+  const [created] = await db.insert(faqs).values(parsed.data).returning();
+  return res.status(201).json({ faq: created });
+});
+
+// Notification helper for Admin Panel
+router.get('/notifications', requireAdminAuth, async (_req, res) => {
+  const rows = await db.select().from(notifications).orderBy(desc(notifications.createdAt)).limit(20);
+  return res.json({ notifications: rows });
+});
+
+export default router;

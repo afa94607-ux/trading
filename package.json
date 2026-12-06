@@ -5,6 +5,8 @@
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
+    "dev:api": "tsx server.ts",
+    "dev:frontend": "vite --port 3000",
     "start": "tsx server.ts",
     "build": "vite build",
     "preview": "vite preview",

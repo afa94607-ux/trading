@@ -10,7 +10,9 @@ import marketRoutes from './server/routes/markets.ts';
 import tradingRoutes from './server/routes/trading.ts';
 import accountRoutes from './server/routes/account.ts';
 import serviceRoutes from './server/routes/services.ts';
+import adminRoutes from './server/routes/admin.ts';
 import { refreshAllMarkets } from './server/services/marketData.ts';
+import { ensurePlatformReferenceData } from './server/services/platformBootstrap.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -25,6 +27,8 @@ async function startServer() {
   const allowedOrigins = new Set<string>(
     [
       process.env.APP_URL || '',
+      process.env.TRADING_PAGE_ORIGIN || '',
+      process.env.ADMIN_PANEL_ORIGIN || '',
       ...(process.env.ALLOWED_ORIGINS || '').split(','),
     ]
       .map((s) => s.trim().replace(/\/+$/, ''))
@@ -76,37 +80,33 @@ async function startServer() {
     });
   });
 
-  // Read-only platform configuration sync (consumes published Admin Panel configuration from shared DB or Admin Sync API)
-  app.get('/api/platform/config', async (_req, res) => {
-    const adminApiOrigin = (process.env.ADMIN_API_ORIGIN || '').trim().replace(/\/+$/, '');
-    const syncSecret = (process.env.PLATFORM_SYNC_SECRET || '').trim();
-    if (adminApiOrigin && syncSecret) {
-      try {
-        const upstream = await fetch(`${adminApiOrigin}/api/platform-sync/config`, {
-          headers: { 'X-Platform-Sync-Secret': syncSecret },
-          signal: AbortSignal.timeout(5000),
-        });
-        if (upstream.ok) {
-          const synced = await upstream.json();
-          return res.json({ source: 'admin_sync_api', ...synced });
-        }
-      } catch {
-        // Fall back to direct read from shared authoritative database
-      }
+  app.get('/api/ready', async (_req, res) => {
+    try {
+      const { createPool } = await import('./src/db/index.ts');
+      await createPool().query('SELECT 1');
+      return res.json({ ready: true, databaseConnected: true, timestamp: new Date().toISOString() });
+    } catch {
+      return res.status(503).json({ ready: false, databaseConnected: false, timestamp: new Date().toISOString() });
     }
+  });
 
+  // Read-only platform configuration sync (reads published Admin Panel configuration from shared DB)
+  app.get('/api/platform/config', async (_req, res) => {
     try {
       const { createPool } = await import('./src/db/index.ts');
       const pool = createPool();
-      const [announcementsRes, riskRes, settingsRes] = await Promise.all([
+      const [announcementsRes, riskRes, settingsRes, productsRes] = await Promise.all([
         pool.query(
           `SELECT id, title, content, category, priority, published_at FROM announcements WHERE status = 'published' ORDER BY published_at DESC LIMIT 20`
         ).catch(() => ({ rows: [] })),
         pool.query(
-          `SELECT id, control_code, scope, target_symbol, control_type, rule_value, reason FROM risk_controls WHERE status = 'active' ORDER BY created_at DESC LIMIT 50`
+          `SELECT id, control_code, scope, target_symbol, control_type, rule_value, reason FROM risk_controls WHERE status = 'active' AND approval_status = 'approved' ORDER BY created_at DESC LIMIT 50`
         ).catch(() => ({ rows: [] })),
         pool.query(
-          `SELECT category, setting_key, value_json, effective_date FROM system_settings WHERE category <> 'email_sms' ORDER BY category, setting_key`
+          `SELECT category, setting_key, value_json, effective_date FROM platform_settings WHERE is_secret = false AND category <> 'email_sms' ORDER BY category, setting_key`
+        ).catch(() => ({ rows: [] })),
+        pool.query(
+          `SELECT symbol, display_name, category, homepage_visible, trading_enabled, min_order_amount, max_order_amount, fee_rate, display_order FROM products ORDER BY display_order ASC`
         ).catch(() => ({ rows: [] })),
       ]);
 
@@ -115,6 +115,7 @@ async function startServer() {
         syncedAt: new Date().toISOString(),
         publishedAnnouncements: announcementsRes.rows,
         activeRiskControls: riskRes.rows,
+        products: productsRes.rows,
         settings: settingsRes.rows.map((r: { category: string; setting_key: string; value_json: string; effective_date: string | null }) => ({
           category: r.category,
           key: r.setting_key,
@@ -128,6 +129,7 @@ async function startServer() {
         syncedAt: new Date().toISOString(),
         publishedAnnouncements: [],
         activeRiskControls: [],
+        products: [],
         settings: [],
       });
     }
@@ -138,6 +140,7 @@ async function startServer() {
   app.use('/api/markets', marketRoutes);
   app.use('/api/practice', tradingRoutes);
   app.use('/api/account', accountRoutes);
+  app.use('/api/admin', adminRoutes);
   app.use('/api', serviceRoutes);
 
   // Unknown API routes return clean JSON 404
@@ -214,7 +217,8 @@ async function startServer() {
   }, 8000);
 
   server.listen(PORT, '0.0.0.0', () => {
-    console.log(`Aurex Exchange server running at http://localhost:${PORT}`);
+    console.log(`Aurex Exchange shared backend API running at http://localhost:${PORT}`);
+    ensurePlatformReferenceData().catch(() => {});
   });
 }
 

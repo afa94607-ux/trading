@@ -4,6 +4,7 @@ import * as dotenv from 'dotenv';
 dotenv.config();
 
 const sqlHost = process.env.SQL_HOST;
+const sqlPort = Number(process.env.SQL_PORT || 5432);
 const sqlDbName = process.env.SQL_DB_NAME;
 const user = process.env.SQL_ADMIN_USER;
 const password = process.env.SQL_ADMIN_PASSWORD;
@@ -28,6 +29,7 @@ export default defineConfig({
   schemaFilter: ['public'],
   dbCredentials: {
     host: sqlHost,
+    port: sqlPort,
     user: user,
     password: password,
     database: sqlDbName,
