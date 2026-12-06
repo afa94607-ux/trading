@@ -1056,6 +1056,79 @@ router.post('/administrators', requireAdminAuth, requirePermission('*'), async (
   return res.status(201).json({ administrator: created });
 });
 
+router.patch('/administrators/:id', requireAdminAuth, requirePermission('*'), async (req: AdminRequest, res) => {
+  const targetId = Number(req.params.id);
+  if (!Number.isInteger(targetId)) {
+    return res.status(400).json({ error: 'Invalid administrator ID.' });
+  }
+  const schema = z.object({
+    roleCode: z.string().min(2).optional(),
+    status: z.enum(['active', 'disabled']).optional(),
+    newPassword: z.string().min(10).max(128).optional(),
+    reason: z.string().max(300).optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid administrator update payload (password min 10 chars).' });
+  }
+
+  const [prev] = await db
+    .select()
+    .from(administrators)
+    .where(eq(administrators.id, targetId))
+    .limit(1);
+  if (!prev) {
+    return res.status(404).json({ error: 'Administrator not found.' });
+  }
+  if (targetId === req.adminUser!.id && parsed.data.status === 'disabled') {
+    return res.status(400).json({ error: 'You cannot disable your own active Super Administrator account.' });
+  }
+
+  const updates: Record<string, unknown> = { updatedAt: new Date() };
+  if (parsed.data.roleCode) updates.roleCode = parsed.data.roleCode;
+  if (parsed.data.status) updates.status = parsed.data.status;
+  if (parsed.data.newPassword) {
+    updates.passwordHash = await hashPassword(parsed.data.newPassword);
+  }
+
+  const [updated] = await db
+    .update(administrators)
+    .set(updates)
+    .where(eq(administrators.id, targetId))
+    .returning({
+      id: administrators.id,
+      username: administrators.username,
+      email: administrators.email,
+      roleCode: administrators.roleCode,
+      status: administrators.status,
+      twoFactorEnabled: administrators.twoFactorEnabled,
+    });
+
+  // Revoke active sessions if disabled or password reset
+  if (parsed.data.status === 'disabled' || parsed.data.newPassword) {
+    await db
+      .update(adminSessions)
+      .set({ revokedAt: new Date() })
+      .where(eq(adminSessions.adminId, targetId));
+  }
+
+  await recordAdminAudit({
+    adminId: req.adminUser!.id,
+    action: 'administrator.update',
+    resourceType: 'administrators',
+    resourceId: String(targetId),
+    previousValue: { roleCode: prev.roleCode, status: prev.status },
+    newValue: {
+      roleCode: updated.roleCode,
+      status: updated.status,
+      passwordRotated: Boolean(parsed.data.newPassword),
+    },
+    reason: parsed.data.reason || 'Administrator account updated',
+  });
+
+  return res.json({ administrator: updated });
+});
+
 router.get('/roles', requireAdminAuth, requirePermission('dashboard:read'), async (_req, res) => {
   const rows = await db.select().from(adminRoles).orderBy(adminRoles.id);
   return res.json({
