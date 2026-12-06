@@ -416,6 +416,7 @@ export const administrators = pgTable('administrators', {
   email: text('email').notNull().unique(),
   passwordHash: text('password_hash').notNull(),
   roleCode: text('role_code').default('read_only_auditor').notNull(),
+  isOwner: boolean('is_owner').default(false).notNull(),
   status: text('status').default('active').notNull(), // 'active' | 'disabled'
   twoFactorEnabled: boolean('two_factor_enabled').default(false).notNull(),
   twoFactorSecret: text('two_factor_secret'),

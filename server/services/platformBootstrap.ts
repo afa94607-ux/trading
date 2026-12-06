@@ -1,7 +1,10 @@
-import { sql } from 'drizzle-orm';
+import { asc, eq, sql } from 'drizzle-orm';
 import { db } from '../../src/db/index.ts';
 import {
   adminRoles,
+  administrators,
+  adminSessions,
+  auditLogs,
   contractConfigurations,
   loanProducts,
   marketDataSources,
@@ -243,6 +246,60 @@ export async function ensurePlatformReferenceData(): Promise<void> {
       isEnabled: false,
     })
     .onConflictDoNothing();
+
+  // Verify and protect the original owner account by immutable ID (never by username)
+  const existingOwners = await db
+    .select({ id: administrators.id })
+    .from(administrators)
+    .where(eq(administrators.isOwner, true))
+    .limit(1);
+
+  if (existingOwners.length === 0) {
+    const setupAudit = await db
+      .select({ resourceId: auditLogs.resourceId })
+      .from(auditLogs)
+      .where(eq(auditLogs.action, 'admin.initial_setup'))
+      .orderBy(asc(auditLogs.id))
+      .limit(1);
+
+    const ownerIdFromAudit = setupAudit[0]?.resourceId ? Number(setupAudit[0].resourceId) : null;
+    const ownerRows = ownerIdFromAudit && Number.isInteger(ownerIdFromAudit)
+      ? await db.select().from(administrators).where(eq(administrators.id, ownerIdFromAudit)).limit(1)
+      : await db.select().from(administrators).orderBy(asc(administrators.id)).limit(1);
+
+    if (ownerRows.length > 0) {
+      const owner = ownerRows[0];
+      const roleChanged = owner.roleCode !== 'super_admin' || owner.status !== 'active';
+      await db
+        .update(administrators)
+        .set({
+          isOwner: true,
+          roleCode: 'super_admin',
+          status: 'active',
+          updatedAt: new Date(),
+        })
+        .where(eq(administrators.id, owner.id));
+
+      if (roleChanged) {
+        await db
+          .update(adminSessions)
+          .set({ revokedAt: new Date() })
+          .where(eq(adminSessions.adminId, owner.id));
+
+        await db.insert(auditLogs).values({
+          adminId: owner.id,
+          action: 'owner.integrity_restored',
+          resourceType: 'administrators',
+          resourceId: String(owner.id),
+          previousValueJson: JSON.stringify({ roleCode: owner.roleCode, status: owner.status, isOwner: false }),
+          newValueJson: JSON.stringify({ roleCode: 'super_admin', status: 'active', isOwner: true }),
+          reason: 'Automatic original owner account protection and Super Administrator restoration',
+          approvalStatus: 'approved',
+          detailsJson: JSON.stringify({ ownerId: owner.id }),
+        });
+      }
+    }
+  }
 
   bootstrapped = true;
 }

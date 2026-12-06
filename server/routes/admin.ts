@@ -114,6 +114,7 @@ router.post('/auth/setup', async (req, res) => {
         email: parsed.data.email.trim().toLowerCase(),
         passwordHash,
         roleCode: 'super_admin',
+        isOwner: true,
         status: 'active',
       })
       .returning({
@@ -232,6 +233,7 @@ router.post('/auth/login', adminLoginLimiter, async (req, res) => {
         email: admin.email,
         roleCode: admin.roleCode,
         roleName: role?.name || admin.roleCode,
+        isOwner: Boolean(admin.isOwner),
         permissions: role ? JSON.parse(role.permissionsJson) : [],
         twoFactorEnabled: admin.twoFactorEnabled,
       },
@@ -1053,6 +1055,7 @@ router.get('/administrators', requireAdminAuth, requirePermission('*'), async (_
       username: administrators.username,
       email: administrators.email,
       roleCode: administrators.roleCode,
+      isOwner: administrators.isOwner,
       status: administrators.status,
       twoFactorEnabled: administrators.twoFactorEnabled,
       lastLoginAt: administrators.lastLoginAt,
@@ -1088,6 +1091,7 @@ router.post('/administrators', requireAdminAuth, requirePermission('*'), async (
       username: administrators.username,
       email: administrators.email,
       roleCode: administrators.roleCode,
+      isOwner: administrators.isOwner,
       status: administrators.status,
     });
 
@@ -1125,6 +1129,11 @@ router.patch('/administrators/:id', requireAdminAuth, requirePermission('*'), as
   if (!prev) {
     return res.status(404).json({ error: 'Administrator not found.' });
   }
+  if (prev.isOwner && ((parsed.data.roleCode && parsed.data.roleCode !== 'super_admin') || parsed.data.status === 'disabled')) {
+    return res.status(403).json({
+      error: 'Protected platform owner account cannot be downgraded or disabled.',
+    });
+  }
   if (targetId === req.adminUser!.id && (parsed.data.status === 'disabled' || (parsed.data.roleCode && parsed.data.roleCode !== prev.roleCode))) {
     return res.status(400).json({ error: 'You cannot disable or change the role of your own active Super Administrator account.' });
   }
@@ -1154,6 +1163,7 @@ router.patch('/administrators/:id', requireAdminAuth, requirePermission('*'), as
       username: administrators.username,
       email: administrators.email,
       roleCode: administrators.roleCode,
+      isOwner: administrators.isOwner,
       status: administrators.status,
       twoFactorEnabled: administrators.twoFactorEnabled,
     });

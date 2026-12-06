@@ -10,6 +10,7 @@ export interface AuthenticatedAdmin {
   email: string;
   roleCode: string;
   roleName: string;
+  isOwner: boolean;
   permissions: string[];
   twoFactorEnabled: boolean;
   sessionId: number;
@@ -72,6 +73,7 @@ export async function requireAdminAuth(req: AdminRequest, res: Response, next: N
       email: row.admin.email,
       roleCode: row.admin.roleCode,
       roleName: row.role?.name || row.admin.roleCode,
+      isOwner: Boolean(row.admin.isOwner),
       permissions,
       twoFactorEnabled: row.admin.twoFactorEnabled,
       sessionId: row.sessionId,
