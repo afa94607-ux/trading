@@ -365,10 +365,13 @@ export function RegisterPage() {
           <div className="flex gap-2">
             <input
               type="text"
+              inputMode="numeric"
+              pattern="[0-9]{6}"
+              maxLength={6}
               value={verificationCode}
-              onChange={(e) => setVerificationCode(e.target.value)}
-              placeholder="6-digit code"
-              className="flex-1 px-3.5 py-2.5 rounded-xl bg-[#F5F6F8] dark:bg-[#0B0E11] border border-neutral-200 dark:border-neutral-800 text-sm font-num focus:outline-none focus:border-[#FFD500]"
+              onChange={(e) => setVerificationCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+              placeholder="6-digit numeric code"
+              className="flex-1 px-3.5 py-2.5 rounded-xl bg-[#F5F6F8] dark:bg-[#0B0E11] border border-neutral-200 dark:border-neutral-800 text-sm font-num tracking-widest focus:outline-none focus:border-[#FFD500]"
             />
             <button
               type="button"

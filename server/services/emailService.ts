@@ -1,51 +1,43 @@
 import nodemailer from 'nodemailer';
 
-export interface SmtpConfigStatus {
+export type EmailProviderType = 'resend' | 'brevo' | 'smtp' | 'none';
+
+export interface EmailConfigStatus {
   configured: boolean;
-  host: string;
-  port: number;
-  secure: boolean;
+  provider: EmailProviderType;
   from: string;
 }
 
-export function getSmtpConfigStatus(): SmtpConfigStatus {
-  const host = (process.env.SMTP_HOST || '').trim();
-  const port = Number(process.env.SMTP_PORT || 587);
-  const user = (process.env.SMTP_USER || '').trim();
-  const pass = (process.env.SMTP_PASS || '').trim();
-  const secureEnv = (process.env.SMTP_SECURE || '').trim().toLowerCase();
-  const secure = secureEnv ? secureEnv === 'true' : port === 465;
-  const from = (process.env.SMTP_FROM || user || 'no-reply@aurex-exchange.local').trim();
+export function getEmailConfigStatus(): EmailConfigStatus {
+  const resendKey = (process.env.RESEND_API_KEY || '').trim();
+  const brevoKey = (process.env.BREVO_API_KEY || '').trim();
+  const smtpHost = (process.env.SMTP_HOST || '').trim();
+  const smtpUser = (process.env.SMTP_USER || '').trim();
+  const smtpPass = (process.env.SMTP_PASS || '').trim();
 
-  return {
-    configured: Boolean(host && user && pass),
-    host,
-    port,
-    secure,
-    from,
-  };
+  const from = (
+    process.env.EMAIL_FROM ||
+    process.env.SMTP_FROM ||
+    smtpUser ||
+    'Aurex Exchange <onboarding@resend.dev>'
+  ).trim();
+
+  if (resendKey) {
+    return { configured: true, provider: 'resend', from };
+  }
+  if (brevoKey) {
+    return { configured: true, provider: 'brevo', from };
+  }
+  if (smtpHost && smtpUser && smtpPass) {
+    return { configured: true, provider: 'smtp', from };
+  }
+  return { configured: false, provider: 'none', from };
 }
 
-export async function sendVerificationEmail(params: {
-  to: string;
+function buildVerificationEmailContent(params: {
   code: string;
   purpose: 'register' | 'verify_email' | 'reset_password';
-}): Promise<void> {
-  const status = getSmtpConfigStatus();
-  if (!status.configured) {
-    throw new Error('SMTP service is not configured.');
-  }
-
-  const transporter = nodemailer.createTransport({
-    host: status.host,
-    port: status.port,
-    secure: status.secure,
-    auth: {
-      user: process.env.SMTP_USER!.trim(),
-      pass: process.env.SMTP_PASS!.trim(),
-    },
-  });
-
+}) {
   const purposeLabelEn =
     params.purpose === 'reset_password'
       ? 'Password Reset Verification'
@@ -94,6 +86,88 @@ export async function sendVerificationEmail(params: {
     </div>
   `;
 
+  return { subject, text, html };
+}
+
+export async function sendVerificationEmail(params: {
+  to: string;
+  code: string;
+  purpose: 'register' | 'verify_email' | 'reset_password';
+}): Promise<{ provider: EmailProviderType }> {
+  const status = getEmailConfigStatus();
+  if (!status.configured) {
+    throw new Error('Email verification API is not configured.');
+  }
+
+  const { subject, text, html } = buildVerificationEmailContent(params);
+
+  // 1. Resend HTTPS API (Port 443 — Railway compatible)
+  if (status.provider === 'resend') {
+    const res = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${process.env.RESEND_API_KEY!.trim()}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        from: status.from,
+        to: [params.to],
+        subject,
+        text,
+        html,
+      }),
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!res.ok) {
+      const errBody = await res.text().catch(() => '');
+      throw new Error(`Resend API error (${res.status}): ${errBody.slice(0, 200)}`);
+    }
+    return { provider: 'resend' };
+  }
+
+  // 2. Brevo HTTPS API (Port 443 — Railway compatible)
+  if (status.provider === 'brevo') {
+    const senderEmail = status.from.includes('<')
+      ? status.from.match(/<([^>]+)>/)?.[1] || status.from
+      : status.from;
+    const res = await fetch('https://api.brevo.com/v3/smtp/email', {
+      method: 'POST',
+      headers: {
+        'api-key': process.env.BREVO_API_KEY!.trim(),
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify({
+        sender: { name: 'Aurex Exchange', email: senderEmail },
+        to: [{ email: params.to }],
+        subject,
+        textContent: text,
+        htmlContent: html,
+      }),
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!res.ok) {
+      const errBody = await res.text().catch(() => '');
+      throw new Error(`Brevo API error (${res.status}): ${errBody.slice(0, 200)}`);
+    }
+    return { provider: 'brevo' };
+  }
+
+  // 3. Optional SMTP fallback (non-Railway or dedicated SMTP hosts)
+  const port = Number(process.env.SMTP_PORT || 587);
+  const secureEnv = (process.env.SMTP_SECURE || '').trim().toLowerCase();
+  const secure = secureEnv ? secureEnv === 'true' : port === 465;
+
+  const transporter = nodemailer.createTransport({
+    host: process.env.SMTP_HOST!.trim(),
+    port,
+    secure,
+    auth: {
+      user: process.env.SMTP_USER!.trim(),
+      pass: process.env.SMTP_PASS!.trim(),
+    },
+  });
+
   await transporter.sendMail({
     from: status.from,
     to: params.to,
@@ -101,4 +175,5 @@ export async function sendVerificationEmail(params: {
     text,
     html,
   });
+  return { provider: 'smtp' };
 }

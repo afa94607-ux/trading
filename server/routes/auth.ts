@@ -16,7 +16,7 @@ import {
 } from '../security/crypto.ts';
 import { provisionUserResources, logSecurityEvent, logAudit } from '../database/users.ts';
 import { requireAuth, getClientIp, type AuthRequest } from '../middleware/auth.ts';
-import { getSmtpConfigStatus, sendVerificationEmail } from '../services/emailService.ts';
+import { getEmailConfigStatus, sendVerificationEmail } from '../services/emailService.ts';
 
 const router = Router();
 
@@ -61,7 +61,7 @@ router.post('/request-code', authRateLimit, async (req, res) => {
 
   try {
     const isPhone = !normalizedTarget.includes('@');
-    const smtpStatus = getSmtpConfigStatus();
+    const emailStatus = getEmailConfigStatus();
     if (isPhone && !process.env.SMS_PROVIDER_KEY) {
       return res.status(400).json({
         error:
@@ -99,12 +99,12 @@ router.post('/request-code', authRateLimit, async (req, res) => {
       });
     }
 
-    if (process.env.NODE_ENV === 'production' && !smtpStatus.configured) {
+    if (process.env.NODE_ENV === 'production' && !emailStatus.configured) {
       return res.status(503).json({
         sent: false,
         providerConfigured: false,
         error:
-          'Email verification service is not configured yet. Configure SMTP settings in the backend environment.',
+          'Email verification service is not configured yet. Configure RESEND_API_KEY or BREVO_API_KEY (HTTPS port 443) in the backend environment.',
       });
     }
 
@@ -119,7 +119,7 @@ router.post('/request-code', authRateLimit, async (req, res) => {
       expiresAt,
     });
 
-    if (smtpStatus.configured) {
+    if (emailStatus.configured) {
       try {
         await sendVerificationEmail({
           to: normalizedTarget,
@@ -127,11 +127,11 @@ router.post('/request-code', authRateLimit, async (req, res) => {
           purpose,
         });
       } catch (mailErr) {
-        console.error('SMTP delivery failed for verification email:', mailErr instanceof Error ? mailErr.message : 'unknown error');
+        console.error('Email API delivery failed:', mailErr instanceof Error ? mailErr.message : 'unknown error');
         return res.status(502).json({
           sent: false,
           providerConfigured: true,
-          error: 'Failed to send verification email via SMTP. Please check your email address or SMTP configuration.',
+          error: 'Failed to deliver verification email. Please verify your email address or provider API key.',
         });
       }
       return res.json({
@@ -139,17 +139,18 @@ router.post('/request-code', authRateLimit, async (req, res) => {
         expiresInSeconds: 300,
         cooldownSeconds: 60,
         providerConfigured: true,
+        provider: emailStatus.provider,
         message: 'Verification code sent to your email address. Valid for 5 minutes.',
       });
     }
 
-    // Local development fallback when SMTP is not yet configured
+    // Local development fallback when email provider is not yet configured
     return res.json({
       sent: true,
       expiresInSeconds: 300,
       cooldownSeconds: 60,
       providerConfigured: false,
-      message: 'Local development mode (SMTP not configured). Use the test verification code below.',
+      message: 'Local development mode (no email API key configured). Use the test verification code below.',
       previewVerificationCode: code,
     });
   } catch (error) {
@@ -200,13 +201,18 @@ router.post('/register', authRateLimit, async (req, res) => {
     }
 
     let emailVerified = false;
-    const smtpStatus = getSmtpConfigStatus();
-    if ((smtpStatus.configured || process.env.NODE_ENV === 'production') && !verificationCode) {
+    const emailStatus = getEmailConfigStatus();
+    if ((emailStatus.configured || process.env.NODE_ENV === 'production') && !verificationCode) {
       return res.status(400).json({
         error: 'Please enter the 6-digit email verification code sent to your email.',
       });
     }
     if (verificationCode) {
+      if (!/^\d{6}$/.test(verificationCode)) {
+        return res.status(400).json({
+          error: 'Verification code must be exactly 6 numeric digits (0-9).',
+        });
+      }
       const attemptKey = `${normalizedEmail}:register`;
       if (!checkCodeAttemptLimit(attemptKey)) {
         return res.status(429).json({
