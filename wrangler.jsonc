@@ -26,6 +26,6 @@
   // ],
   "vars": {
     "APP_MODE": "paper_trading",
-    "API_ORIGIN": ""
+    "API_ORIGIN": "https://trading-platform-api-production-db18a669.up.railway.app"
   }
 }
