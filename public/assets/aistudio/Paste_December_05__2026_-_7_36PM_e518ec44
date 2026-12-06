@@ -1,0 +1,1534 @@
+# COMPLETE ADMIN PANEL DEVELOPMENT — FINANCIAL TRADING PLATFORM
+
+## 1. Main project instructions
+
+Build a complete, professional and secure Admin Panel for my financial trading platform.
+
+Use all 12 attached screenshots as the main references for the Admin Panel design, layout, navigation, tables, forms, configuration pages and management workflows.
+
+IMPORTANT:
+
+- Build the Admin Panel as a completely independent project.
+- Do not combine the Admin Panel with the customer-facing Trading Page.
+- Do not rebuild the Trading Page.
+- Do not modify or delete the existing Trading Page.
+- Create a separate Admin Panel codebase.
+- Prepare it for a separate GitHub repository.
+- Prepare it for a separate production domain.
+- I will upload the completed project to GitHub and deploy it myself later.
+- Do not automatically deploy the application.
+
+The Admin Panel must be a functional management application with persistent database records, secure authentication and backend APIs.
+
+Do not create only a visual prototype.
+
+## 2. Strict data integrity requirements
+
+Do not create:
+
+- Demo customer accounts
+- Default customer accounts
+- Fake registered users
+- Fake financial balances
+- Fake deposits
+- Fake withdrawals
+- Fake loans
+- Fake trading orders
+- Fake profits
+- Fake market prices
+- Automatically generated financial histories
+- Hardcoded dashboard statistics
+
+All production records must originate from genuine registered accounts, verified provider transactions, authenticated operations or independently sourced market data.
+
+Start the production database with zero customer accounts and zero financial transactions.
+
+Display zero values and professional empty states when records do not exist.
+
+Automated tests may use temporary fixtures in a completely isolated test database. Never include those fixtures in production.
+
+Real-money operations must remain disabled until authorized financial providers, required approvals and security controls are configured.
+
+## 3. Technology stack
+
+Use the following technologies:
+
+- React
+- TypeScript
+- Vite
+- Tailwind CSS
+- Node.js
+- Express.js for local development
+- Cloudflare Workers-compatible API architecture
+- Cloudflare D1 or a compatible persistent SQL database
+- Lucide React icons
+- A professional charting library
+- Secure authentication and session management
+
+Use a modular architecture.
+
+Do not place the entire application inside one source file.
+
+Make the project compatible with Windows and VS Code.
+
+Prefer open-source libraries and free-tier infrastructure wherever practical.
+
+## 4. Admin Panel design
+
+Follow the visual structure of the attached screenshots.
+
+Main color scheme:
+
+- Sidebar: #2F4054
+- Expanded submenu: #1E2B3B
+- Primary blue: #1890FF
+- Success green: #13C66B
+- Danger red: #FF4D4F
+- Warning orange: #FAAD14
+- Background: #F5F7FA
+- Content background: #FFFFFF
+- Main text: #303133
+- Border: #DCDFE6
+
+Create:
+
+- Fixed left sidebar
+- Collapsible navigation
+- Top navigation header
+- Breadcrumb navigation
+- Open-page tabs
+- Administrator profile dropdown
+- Notification center
+- Full-screen button
+- Search button
+- Responsive content area
+- Professional dashboard cards
+- Large management tables
+- Editable modal forms
+- Confirmation dialogs
+- Pagination
+- Loading indicators
+- Empty-state messages
+- Error notifications
+
+The layout must be optimized for desktop computers and laptops.
+
+Also support tablets and mobile devices.
+
+Keep forms readable at 100% browser zoom.
+
+Avoid tiny text, unnecessary empty spaces, overlapping elements and broken layouts.
+
+## 5. Administrator login
+
+Create a separate administrator login page.
+
+Required fields:
+
+- Username
+- Password
+- Two-factor authentication when configured
+
+Include:
+
+- Original platform logo
+- Secure login button
+- Show or hide password
+- Session expiration
+- Forgot password workflow
+- Logout
+
+Do not create a public administrator registration page.
+
+Create the initial Super Admin through a secure one-time setup command or protected bootstrap process.
+
+Do not hardcode default usernames or passwords.
+
+Passwords must be securely hashed.
+
+Implement login rate limiting, session revocation and security event logging.
+
+## 6. Administrator roles and permissions
+
+Create role-based access control.
+
+Required administrator roles:
+
+- Super Administrator
+- Platform Manager
+- User Manager
+- Financial Manager
+- Risk Manager
+- Customer Support
+- Compliance Reviewer
+- Read-Only Auditor
+
+Allow the Super Administrator to:
+
+- Create administrator accounts
+- Assign roles
+- Change permissions
+- Disable administrator accounts
+- Revoke sessions
+- Initiate secure password resets
+- Review administrator activity
+
+Permissions must be enforced by the backend, not only by hiding frontend buttons.
+
+Sensitive financial and configuration operations must support independent approval.
+
+## 7. Dashboard
+
+Build the dashboard based on the attached dashboard screenshot.
+
+Create eight primary statistics cards:
+
+1. Total verified deposits
+2. Total completed withdrawals
+3. Today's verified deposits
+4. Today's completed withdrawals
+5. Outstanding loan principal
+6. Total contract trading volume
+7. Total registered users
+8. Total collected trading fees
+
+Add secondary dashboard statistics:
+
+- Active users
+- Open positions
+- Pending orders
+- Completed orders
+- Pending verification requests
+- Pending financial reviews
+- Total platform exposure
+- Recorded trading fees
+- Realized and unrealized P&L
+- Market data provider status
+- Backend API status
+
+Include date filters:
+
+- Today
+- Yesterday
+- Last 7 days
+- Last 30 days
+- This month
+- Custom date range
+
+Include charts for:
+
+- User registrations
+- Trading volume
+- Deposits and withdrawals
+- Trading fees
+- Risk exposure
+
+Calculate every statistic from actual database records.
+
+Do not copy the numerical values shown in the screenshots.
+
+Display the current date, time and selected reporting timezone.
+
+## 8. Sidebar navigation
+
+Create the following complete sidebar structure.
+
+Dashboard
+
+User Management:
+
+- User Levels
+- Registered Users
+- Identity Verification
+- Account Security
+- Login Records
+
+Product Management:
+
+- Edit Products
+- Product Categories
+- Product Configuration
+- Leverage Contract Management
+- Leverage Contract Orders
+
+Delivery Contracts:
+
+- Contract Products
+- Contract Orders
+- Settlement Records
+
+Smart Trading:
+
+- Strategy Management
+- Product Configuration
+- Strategy Orders
+- Performance Reports
+
+Risk Management:
+
+- Market Status
+- Exposure Limits
+- Position Limits
+- Trading Restrictions
+- Circuit Breakers
+- Risk Events
+
+Loan Management:
+
+- Loan Products
+- Loan Applications
+- Loan Records
+- Repayment Records
+
+Announcement Management:
+
+- Announcements
+- Notifications
+- Homepage Banners
+
+Fund Management:
+
+- Deposit Records
+- Withdrawal Records
+- Account Ledgers
+- Financial Reconciliation
+- Fee Records
+
+System Settings:
+
+- Content Management
+- Parameter Settings
+- Market Settings
+- Account Settings
+- Fund Settings
+- Email and SMS Settings
+
+System Management:
+
+- Administrator Accounts
+- Role Management
+- Permission Management
+- Operation Logs
+
+System Monitoring:
+
+- Server Status
+- API Monitoring
+- Database Status
+- Market Data Monitoring
+- Security Events
+- Error Logs
+
+Customer Support:
+
+- Support Tickets
+- Customer Messages
+- Frequently Asked Questions
+
+Every menu must open a real corresponding management page.
+
+## 9. User management
+
+Build the user management table based on the attached reference screenshot.
+
+Display the following columns:
+
+- User ID
+- Username
+- Email
+- Phone number
+- Account identifier
+- Referral code
+- Available balance
+- Reserved margin
+- Loan balance
+- Realized profit or loss
+- Unrealized profit or loss
+- Total deposits
+- Total withdrawals
+- Verification status
+- Account status
+- Registration date
+- Last login
+- Remarks
+- Actions
+
+Include filters for:
+
+- User ID
+- Username
+- Email
+- Phone number
+- Account status
+- Verification status
+- Registration date
+
+Provide authorized actions:
+
+- View user details
+- Edit permitted profile information
+- Initiate password reset
+- Change user level
+- Add administrative remarks
+- Review account activity
+- Review financial records
+- Review trading history
+- Restrict account access for documented security reasons
+- Restore authorized account access
+
+Account restrictions must have a documented reason and audit trail.
+
+Never provide administrators with access to customer plaintext passwords.
+
+Do not allow administrators to impersonate customers, secretly modify customer trading results or arbitrarily confiscate funds.
+
+## 10. User details page
+
+Create a detailed user information page.
+
+Include separate tabs:
+
+- Personal Information
+- Account Overview
+- Identity Verification
+- Financial Ledger
+- Deposit History
+- Withdrawal History
+- Trading History
+- Open Positions
+- Loan Records
+- Security Records
+- Support History
+- Administrative Notes
+
+All records must be associated with the correct unique user ID.
+
+Never combine records from multiple users.
+
+Mask sensitive personal information for administrators without the appropriate permissions.
+
+## 11. User level management
+
+Allow authorized administrators to configure user levels based on published eligibility requirements.
+
+Include:
+
+- Level name
+- Level description
+- Eligibility criteria
+- Position limits
+- Trading fee schedule
+- Available services
+- Status
+- Display order
+
+Changes must be recorded in the audit logs.
+
+Do not use account levels to determine artificial winning or losing outcomes.
+
+## 12. Identity verification management
+
+Create an identity verification review interface.
+
+Include:
+
+- User ID
+- Customer name
+- Country or region
+- Verification provider reference
+- Submission date
+- Verification status
+- Review status
+- Review notes
+
+Support statuses:
+
+- Not submitted
+- Pending
+- Under review
+- Verified
+- Rejected
+- Additional information required
+
+Use an authorized verification provider for real identity checks.
+
+Do not falsely mark an unverified identity as verified.
+
+Protect identity information and restrict access to authorized compliance staff.
+
+## 13. Trading product management
+
+Build the product management page based on the attached product table screenshot.
+
+Display:
+
+- Product code
+- Product name
+- Display name
+- Product icon
+- Product category
+- Current market price
+- 24-hour change
+- Mini price chart
+- Market data source
+- Last updated time
+- Trading status
+- Display order
+- Homepage visibility
+- Actions
+
+Product categories:
+
+- Cryptocurrency
+- Forex
+- Precious metals
+- Other supported instruments
+
+Support instruments such as:
+
+- BTC-USDT
+- ETH-USDT
+- DOGE-USDT
+- SOL-USDT
+- TRX-USDT
+- XRP-USDT
+- AAVE-USDT
+- GBP/USD
+- EUR/USD
+- NZD/USD
+- USD/CHF
+- USD/JPY
+- GBP/AUD
+- XAU/USD
+- XAG/USD
+
+Allow authorized administrators to:
+
+- Add a supported product
+- Edit product name
+- Edit display name
+- Upload product icon
+- Assign a category
+- Configure display order
+- Enable or disable new trading
+- Enable or disable homepage visibility
+- Configure a documented market data provider
+- Archive inactive products
+
+Do not allow editing of externally sourced market prices.
+
+Do not delete products that have historical orders. Archive them while preserving their financial records.
+
+## 14. Leverage contract management
+
+Build the leverage configuration modal based on the first attached screenshot.
+
+Include:
+
+- Product selector
+- Maximum permitted leverage
+- Margin requirements
+- Trading fee percentage
+- Contract size
+- Minimum order quantity
+- Maximum order quantity
+- Price precision
+- Quantity precision
+- Maintenance margin
+- Liquidation threshold
+- Stop-loss limits
+- Take-profit limits
+- Trading status
+
+Trading schedule configuration:
+
+- Day-based schedule
+- Weekly schedule
+- Monthly schedule
+- Select trading dates
+- Select trading hours
+- Select all available dates
+- Select all available hours
+- Trading timezone
+- Market holidays
+
+Validate every configuration value.
+
+Leverage limits must comply with the applicable provider and jurisdictional restrictions.
+
+Do not copy high leverage values from the screenshots as production defaults.
+
+Save the configuration persistently and synchronize permitted settings with the Trading Page through the backend API.
+
+Existing orders must retain their original contractual terms.
+
+## 15. Leverage contract order management
+
+Create a comprehensive leverage order table.
+
+Display:
+
+- Order ID
+- User ID
+- Username
+- Product
+- Position direction
+- Order type
+- Opening price
+- Closing price
+- Quantity
+- Leverage
+- Margin
+- Trading fee
+- Realized profit or loss
+- Unrealized profit or loss
+- Liquidation price
+- Opening time
+- Closing time
+- Order status
+
+Support search, date filters, product filters and status filters.
+
+Allow administrators to inspect orders, investigate execution errors and reconcile discrepancies.
+
+All order executions and liquidation calculations must follow documented, consistent rules.
+
+Do not allow arbitrary changes to individual trade prices or results.
+
+## 16. Fixed-duration contract product management
+
+Build a configuration page based on the delivery contract product screenshot.
+
+Include:
+
+- Product selector
+- Contract availability
+- Contract durations
+- Minimum order amount
+- Maximum order amount
+- Published contract terms
+- Trading schedule
+- Market data source
+- Settlement source
+- Settlement rules
+- Status
+
+Provide an editable duration configuration table.
+
+Each configuration must have:
+
+- Duration in seconds
+- Published contract terms
+- Minimum amount
+- Maximum amount
+- Effective date
+- Configuration version
+
+Allow adding, editing and archiving configurations.
+
+Real-money fixed-duration contracts must not be activated unless the product is permitted and supported by an authorized provider.
+
+Do not advertise guaranteed profits.
+
+## 17. Contract order management
+
+Build the order management interface based on the attached contract order table.
+
+Display:
+
+- Unique order ID
+- User ID
+- Username
+- Email where permitted
+- Trading product
+- Order status
+- Trading direction
+- Opening price
+- Independently sourced settlement price
+- Settlement data source
+- Market outcome
+- Final settlement status
+- Order amount
+- Contract duration
+- Contract terms
+- Trading fees
+- Final profit or loss
+- Opening timestamp
+- Expiration timestamp
+- Settlement timestamp
+
+Include:
+
+- Search
+- Reset filters
+- Refresh
+- Pagination
+- View details
+- Export authorized reports
+
+Settlement must be performed automatically by the backend using trusted external market data and the original contract terms.
+
+Do not implement global forced-win or forced-loss controls.
+
+Do not implement individual forced outcomes.
+
+Do not modify a closing price to produce a selected result.
+
+Protect settled records against unauthorized modification.
+
+If a settlement dispute occurs, preserve the original record and use a documented, independently reviewed correction process.
+
+## 18. Smart trading management
+
+Build the smart trading configuration page based on the attached screenshot.
+
+Create a strategy configuration form containing:
+
+- Strategy name
+- Supported product
+- Strategy duration
+- Minimum allocation
+- Maximum allocation
+- Risk classification
+- Maximum permitted exposure
+- Applicable fees
+- Stop conditions
+- Strategy status
+- Description
+
+Allow administrators to configure and monitor legitimate strategies.
+
+Include:
+
+- Strategy order history
+- Open strategy positions
+- Actual performance
+- Risk metrics
+- Execution errors
+- Provider references
+
+Do not create fabricated strategy returns or guaranteed daily profits.
+
+Real-money automated trading must require suitable authorized integrations and explicit customer consent.
+
+## 19. Risk management and trading controls
+
+Create a professional risk management module using the general form layout of the contract control screenshot.
+
+Provide legitimate operational controls:
+
+- Enable or disable new orders
+- Configure market operating hours
+- Configure maximum position size
+- Configure maximum account exposure
+- Configure maximum product exposure
+- Configure volatility thresholds
+- Configure stale-price thresholds
+- Configure maximum order frequency
+- Schedule maintenance windows
+- Activate circuit breakers
+- Pause trading during provider failures
+
+Create an Add Risk Control modal containing:
+
+- Market selector
+- Control type
+- Risk threshold
+- Start time
+- End time
+- Reason
+- Administrative remarks
+- Approval status
+
+Risk controls must not generate artificial market movements or change existing trade outcomes.
+
+There must be no hidden market-price manipulation functionality.
+
+Keep a permanent record of every risk control activation and deactivation.
+
+## 20. Market data monitoring
+
+Create a market data monitoring page.
+
+Display:
+
+- Market symbol
+- Current external price
+- Provider name
+- Last update timestamp
+- Connection status
+- Data latency
+- Data freshness
+- Provider error count
+- API status
+
+Support documented market data APIs and WebSocket feeds.
+
+When market data is stale or unavailable:
+
+- Clearly indicate unavailable or delayed data.
+- Prevent unsafe new order placement.
+- Follow documented settlement procedures.
+- Notify authorized administrators.
+
+Never generate synthetic prices as a substitute for real external prices.
+
+## 21. Loan management
+
+Build the loan management table based on the loan records screenshot.
+
+Include:
+
+- Loan ID
+- User ID
+- Username
+- Requested amount
+- Approved principal
+- Currency
+- Loan duration
+- Interest rate
+- Annualized rate
+- Total interest
+- Outstanding balance
+- Repayment amount
+- Start date
+- Due date
+- Loan status
+- Provider reference
+- Actions
+
+Status options:
+
+- Submitted
+- Under review
+- Approved
+- Rejected
+- Active
+- Partially repaid
+- Repaid
+- Overdue
+- Cancelled
+
+Create loan product configuration forms.
+
+Include:
+
+- Loan term
+- Minimum loan amount
+- Maximum loan amount
+- Interest calculation method
+- Disclosed fees
+- Eligibility requirements
+- Repayment schedule
+
+Real lending and disbursement must remain disabled until an authorized lending provider and required compliance controls are configured.
+
+Do not issue artificial debts.
+
+Do not use loans as a mechanism to prevent customers from accessing unrelated available funds.
+
+## 22. Deposit management
+
+Build the deposit management page based on the attached funding screenshot.
+
+Display:
+
+- Deposit ID
+- User ID
+- Username
+- Email where permitted
+- Currency
+- Network
+- Deposit amount
+- Confirmed amount
+- Transaction reference
+- Provider reference
+- Submission date
+- Confirmation date
+- Payment evidence where applicable
+- Deposit status
+- Review status
+- Actions
+
+Include search filters:
+
+- User ID
+- Username
+- Currency
+- Transaction reference
+- Deposit type
+- Status
+- Date range
+
+Deposit statuses:
+
+- Awaiting payment
+- Pending confirmation
+- Confirmed
+- Failed
+- Expired
+- Under review
+
+The Admin Panel must only credit real funds after independent verification through an authorized payment or custody provider.
+
+An uploaded screenshot alone must not be considered proof of a successful deposit.
+
+Prevent duplicate credits using transaction references and idempotency controls.
+
+Do not copy deposit addresses or QR codes from the reference screenshots.
+
+Do not allow arbitrary personal wallet addresses to be substituted for authorized custody addresses.
+
+## 23. Withdrawal management
+
+Build a complete withdrawal management page.
+
+Display:
+
+- Withdrawal ID
+- User ID
+- Username
+- Currency
+- Network
+- Requested amount
+- Disclosed transaction fee
+- Net receiving amount
+- Destination reference
+- Request date
+- Review status
+- Provider transaction reference
+- Completion date
+- Withdrawal status
+- Actions
+
+Support statuses:
+
+- Requested
+- Security review
+- Approved
+- Processing
+- Completed
+- Failed
+- Cancelled
+
+Allow authorized financial administrators to review legitimate withdrawal requests.
+
+Require documented reasons for any restrictions or rejection.
+
+Use independent approval for sensitive withdrawals.
+
+Do not mark a withdrawal as completed without actual provider confirmation.
+
+Never require additional deposits, taxes or unlock payments to release existing customer funds.
+
+## 24. Financial ledger and reconciliation
+
+Create a financial ledger page containing:
+
+- Ledger transaction ID
+- User ID
+- Transaction category
+- Currency
+- Debit amount
+- Credit amount
+- Previous balance
+- Resulting balance
+- Associated order or payment reference
+- Timestamp
+- Processing status
+
+Use double-entry accounting where appropriate.
+
+Support:
+
+- Financial reconciliation
+- Provider transaction matching
+- Duplicate transaction detection
+- Balance verification
+- Discrepancy reports
+- Audited correction requests
+
+Do not implement unrestricted balance editing.
+
+Any legitimate accounting correction must create a new auditable ledger entry, include a reason and undergo appropriate authorization.
+
+Preserve the original financial history.
+
+## 25. Announcement management
+
+Create an announcement management system.
+
+Include:
+
+- Announcement title
+- Content
+- Language
+- Announcement category
+- Target audience
+- Publication date
+- Expiration date
+- Priority
+- Publication status
+
+Allow:
+
+- Create announcement
+- Edit announcement
+- Preview announcement
+- Schedule publication
+- Publish
+- Unpublish
+- Archive
+
+Published announcements must automatically become available to the Trading Page through the shared backend API.
+
+## 26. Content management
+
+Create configuration pages for:
+
+- Platform name
+- Original logo
+- Homepage banners
+- Welcome page text
+- Customer support information
+- Frequently asked questions
+- Terms and conditions
+- Privacy policy
+- Risk disclosures
+- Service information
+- Language translations
+
+Use a secure asset upload system.
+
+Validate file types and sizes.
+
+Do not copy existing financial institution branding or private customer information from the reference screenshots.
+
+## 27. System parameter settings
+
+Build the system parameter settings page based on the attached screenshots.
+
+Create four primary tabs:
+
+1. Market Settings
+2. Account Settings
+3. Fund Settings
+4. Email and SMS Settings
+
+Market settings:
+
+- Default trading hours
+- Supported contract durations
+- Trading fee schedules
+- Position limits
+- Margin requirements
+- Supported currencies
+- Market data providers
+- Data freshness limits
+- Trading maintenance settings
+
+Account settings:
+
+- Registration availability
+- Email verification requirements
+- Phone verification requirements
+- Password policy
+- Two-factor authentication
+- Session duration
+- Login attempt limits
+- Account security requirements
+
+Fund settings:
+
+- Published fee configuration
+- Minimum deposit requirements
+- Minimum withdrawal requirements
+- Supported networks
+- Authorized payment providers
+- Authorized custody integrations
+- Financial review requirements
+- Reconciliation settings
+
+All settings must support validation, persistent storage, audit records and effective dates.
+
+Do not implement customer winning probability or losing probability settings.
+
+## 28. Email and SMS configuration
+
+Create a provider configuration interface.
+
+Email settings:
+
+- SMTP host
+- SMTP port
+- Sender email
+- Sender name
+- Encryption type
+- Connection status
+- Test email functionality
+
+SMS settings:
+
+- Provider name
+- Sender identifier
+- Supported countries
+- Provider connection status
+- Test SMS functionality
+
+Store secrets securely on the backend.
+
+Never return provider passwords or full API keys to the frontend.
+
+Clearly display whether each provider is configured and operational.
+
+Do not claim successful message delivery when the provider has not confirmed it.
+
+## 29. System monitoring
+
+Build a real system monitoring page.
+
+Display:
+
+- Backend status
+- Database connectivity
+- API response times
+- API error rates
+- Market feed status
+- Authentication failures
+- Scheduled job status
+- Settlement processing status
+- Payment provider status
+- Email provider status
+- SMS provider status
+
+Include:
+
+- Application logs
+- Error logs
+- Security events
+- Administrator activity
+- Failed requests
+- Database health indicators
+
+Do not generate fake monitoring statistics.
+
+If a metric is unavailable, clearly display its unavailable status.
+
+## 30. Administrator operation logs
+
+Create an append-only administrator audit log.
+
+Every sensitive operation must record:
+
+- Administrator ID
+- Administrator role
+- Action
+- Affected resource
+- Previous permitted value
+- New permitted value
+- Reason
+- Approval reference
+- IP address where appropriate
+- Timestamp
+- Success or failure status
+
+Ordinary administrators must not be able to erase or modify audit records.
+
+Protect logs from unauthorized access.
+
+Never store passwords, private keys, complete payment credentials or verification codes inside logs.
+
+## 31. Connection to the Trading Page
+
+The Admin Panel and Trading Page must remain separate projects.
+
+Use a secure shared backend API and authoritative database.
+
+Do not create a second independent customer database.
+
+The Admin Panel must be able to read authorized platform records and update permitted operational settings.
+
+Synchronize:
+
+- Registered customer accounts
+- Product availability
+- Product display information
+- Trading schedules
+- Published contract terms
+- Trading fees
+- Risk limits
+- Open positions
+- Trading histories
+- Verified financial records
+- Announcements
+- Content settings
+- Security restrictions
+
+When an authorized administrator saves a permitted configuration, the Trading Page must receive the updated configuration through authenticated API requests or an appropriate event mechanism.
+
+Do not use browser localStorage as a shared financial database.
+
+Do not directly expose database credentials to either frontend.
+
+Use the existing Trading Page API contract where available.
+
+If the existing Trading Page source code is not available, document the required integration endpoints and configuration. Do not invent a successful connection.
+
+## 32. Database architecture
+
+Create a modular schema supporting:
+
+- administrators
+- admin_roles
+- admin_permissions
+- admin_sessions
+- users
+- user_profiles
+- user_levels
+- identity_verifications
+- products
+- product_categories
+- market_data_sources
+- market_data_records
+- contract_configurations
+- trading_schedules
+- trading_orders
+- positions
+- settlements
+- strategies
+- strategy_orders
+- risk_controls
+- loan_products
+- loan_applications
+- loans
+- repayments
+- wallets
+- ledger_entries
+- deposits
+- withdrawals
+- payment_provider_events
+- announcements
+- notifications
+- system_settings
+- support_tickets
+- security_events
+- audit_logs
+
+Use database migrations.
+
+Use unique constraints, foreign keys and appropriate indexes.
+
+Do not create duplicate authoritative records when equivalent tables already exist in the shared backend.
+
+Use fixed-point decimal arithmetic for financial calculations.
+
+Prevent duplicate payments, duplicate settlements and race conditions.
+
+Financial updates must be atomic and traceable.
+
+## 33. Backend API
+
+Create authenticated and permission-protected administrative API endpoints.
+
+Required route groups:
+
+- /api/admin/auth
+- /api/admin/dashboard
+- /api/admin/users
+- /api/admin/user-levels
+- /api/admin/verifications
+- /api/admin/products
+- /api/admin/product-categories
+- /api/admin/contract-configurations
+- /api/admin/orders
+- /api/admin/positions
+- /api/admin/settlements
+- /api/admin/strategies
+- /api/admin/risk-controls
+- /api/admin/loans
+- /api/admin/deposits
+- /api/admin/withdrawals
+- /api/admin/ledger
+- /api/admin/reconciliation
+- /api/admin/announcements
+- /api/admin/settings
+- /api/admin/administrators
+- /api/admin/roles
+- /api/admin/permissions
+- /api/admin/monitoring
+- /api/admin/audit-logs
+- /api/admin/support
+
+Implement server-side validation, pagination, search, sorting and authorization.
+
+Do not expose administrator APIs to ordinary Trading Page customers.
+
+## 34. Administrator security
+
+Implement:
+
+- Secure password hashing
+- Multi-factor authentication
+- Role-based authorization
+- Secure session cookies
+- CSRF protection where applicable
+- XSS protection
+- SQL injection prevention
+- CORS restrictions
+- Rate limiting
+- Input validation
+- Session expiration
+- Secure secret storage
+- Administrator activity monitoring
+- Account lockout safeguards
+- Financial approval workflows
+- Audit logging
+- Database backup documentation
+
+Do not create undocumented backdoors, hidden administrator accounts or authentication bypasses.
+
+The Admin Panel must not rely on frontend-only security.
+
+## 35. Multilingual support
+
+Support:
+
+- English
+- Simplified Chinese
+- Traditional Chinese
+- Khmer
+- Thai
+- Vietnamese
+
+Default to English.
+
+Allow administrators to change their preferred language.
+
+Translate sidebar menus, tables, forms, confirmation dialogs, notifications and error messages.
+
+Use centralized translation files.
+
+## 36. Project folder structure
+
+Create a standalone Admin Panel project with the following structure:
+
+- src/components
+- src/pages
+- src/layouts
+- src/hooks
+- src/services
+- src/api
+- src/types
+- src/utils
+- src/locales
+- server/routes
+- server/controllers
+- server/middleware
+- server/services
+- server/security
+- server/database
+- cloudflare
+- migrations
+- tests
+- public/assets
+
+Create all necessary configuration files:
+
+- package.json
+- vite.config.ts
+- tsconfig.json
+- wrangler.jsonc
+- .env.example
+- .gitignore
+- README.md
+
+Do not include the Trading Page source code in this project.
+
+Do not include unnecessary ZIP files.
+
+## 37. Environment configuration
+
+Provide an .env.example containing configuration names without actual secrets.
+
+Include settings for:
+
+- Application environment
+- Admin Panel URL
+- Trading Page URL
+- Shared API URL
+- Database connection
+- Authentication secrets
+- Market data providers
+- Email provider
+- SMS provider
+- Authorized payment providers
+
+Clearly document which configuration values are required.
+
+Never hardcode production credentials or use example credentials as real credentials.
+
+## 38. Local test-run preparation
+
+Make the completed project compatible with VS Code on Windows.
+
+Provide working commands:
+
+npm install
+
+npm run dev
+
+npm run build
+
+npm run typecheck
+
+npm run test
+
+Include a documented initial administrator setup command.
+
+Include database migration instructions.
+
+Ensure that the Admin Panel login works after proper administrator initialization.
+
+Ensure refreshing internal Admin Panel routes does not cause a blank page or 404 error.
+
+Do not require unnecessary paid services merely to run the local application.
+
+## 39. GitHub preparation
+
+Prepare the project for a separate GitHub repository.
+
+Create an appropriate .gitignore.
+
+Exclude:
+
+- node_modules/
+- dist/
+- build/
+- coverage/
+- .env
+- .env.*
+- Private keys
+- Credentials
+- Local database files
+- Temporary files
+- Log files
+- ZIP files
+
+Allow .env.example to be committed.
+
+Do not push the project to GitHub automatically.
+
+I will create or select the GitHub repository myself.
+
+## 40. Cloudflare deployment preparation
+
+Prepare the Admin Panel for independent Cloudflare deployment.
+
+Include:
+
+- Production build configuration
+- Cloudflare-compatible API implementation or integration
+- Worker configuration
+- Static assets configuration
+- SPA routing
+- Database bindings where appropriate
+- Environment-variable configuration
+- Production authentication settings
+- Database migration instructions
+- Deployment documentation
+
+Add a documented deployment command such as:
+
+npm run deploy
+
+The production frontend must not depend on localhost URLs.
+
+Do not deploy automatically.
+
+I will configure the final domain and deploy the project myself later.
+
+## 41. Complete quality assurance
+
+Before completing development, verify:
+
+- Administrator login
+- Administrator logout
+- Session security
+- Sidebar navigation
+- Open-page tabs
+- Dashboard calculations
+- User management
+- Role permissions
+- Product management
+- Market data integration
+- Contract configuration
+- Order history
+- Settlement records
+- Risk controls
+- Financial reconciliation
+- Deposit management
+- Withdrawal management
+- Loan management
+- Announcements
+- System settings
+- Email provider configuration
+- SMS provider configuration
+- Audit logs
+- Responsive layout
+- Database persistence
+- API security
+- Production build
+
+Test unauthorized access attempts.
+
+Test duplicate financial event prevention.
+
+Test that ordinary customers cannot access administrator endpoints.
+
+Test that historical trade results cannot be manipulated through the Admin Panel.
+
+Test that no production demo accounts or fabricated financial records are created.
+
+Run available automated tests and report actual results.
+
+Do not claim that unconfigured external integrations have been successfully tested.
+
+## 42. Final delivery instructions
+
+Complete the Admin Panel as one standalone project.
+
+Do not build another Trading Page.
+
+Do not combine both websites into one project.
+
+Do not include demo accounts or fabricated financial data.
+
+Use the attached screenshots as layout and management workflow references.
+
+All supported management functions must be functional, authenticated and backed by persistent records.
+
+External services that have not been configured must clearly show their unavailable or unconfigured status.
+
+Provide a final development report containing:
+
+- Completed Admin Panel pages
+- Completed backend functionality
+- Project folder structure
+- Database schema
+- API integration documentation
+- Initial administrator setup instructions
+- Local test-run commands
+- GitHub preparation
+- Cloudflare deployment instructions
+- Security test results
+- Required external provider configuration
+- Remaining integration requirements
+- Known limitations
+
+Do not stop after generating the dashboard.
+
+Build the complete Admin Panel with all requested management sections.
+
+Complete as much as possible in one development cycle, without repeatedly asking me to recreate existing project files.
+
+END OF DEVELOPMENT INSTRUCTIONS.

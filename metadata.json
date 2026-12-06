@@ -1,0 +1,6 @@
+{
+  "name": "Aurex Exchange",
+  "description": "A professional multi-asset paper-trading financial platform featuring live crypto, forex, and precious metals markets, candlestick charts, order books, practice contracts, and PostgreSQL-backed account management.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

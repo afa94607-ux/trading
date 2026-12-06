@@ -1,0 +1,636 @@
+import { Router } from 'express';
+import { z } from 'zod';
+import { and, desc, eq, gt, isNull } from 'drizzle-orm';
+import { db } from '../../src/db/index.ts';
+import { users, sessions, verificationCodes } from '../../src/db/schema.ts';
+import {
+  hashPassword,
+  verifyPassword,
+  sha256Hex,
+  generateSecureToken,
+  generateNumericCode,
+  generateAccountNumber,
+  generateTotpSecret,
+  verifyTotpCode,
+  createRateLimiter,
+} from '../security/crypto.ts';
+import { provisionUserResources, logSecurityEvent, logAudit } from '../database/users.ts';
+import { requireAuth, getClientIp, type AuthRequest } from '../middleware/auth.ts';
+
+const router = Router();
+
+const authRateLimit = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 30,
+  keyPrefix: 'auth',
+});
+
+const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+
+const requestCodeSchema = z.object({
+  target: z.string().trim().min(3).max(160),
+  purpose: z.enum(['register', 'verify_email', 'reset_password']),
+});
+
+router.post('/request-code', authRateLimit, async (req, res) => {
+  const parsed = requestCodeSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Please provide a valid email or phone target.' });
+  }
+  const { target, purpose } = parsed.data;
+  const normalizedTarget = target.toLowerCase();
+
+  try {
+    const isPhone = !normalizedTarget.includes('@');
+    const smtpConfigured = Boolean(process.env.SMTP_HOST && process.env.SMTP_USER);
+    if (isPhone && !process.env.SMS_PROVIDER_KEY) {
+      return res.status(400).json({
+        error:
+          'SMS verification requires an authorized SMS provider configuration. Please use email verification or Google Sign-In.',
+      });
+    }
+
+    const code = generateNumericCode(6);
+    const codeHash = sha256Hex(`${normalizedTarget}:${purpose}:${code}`);
+    const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
+
+    await db.insert(verificationCodes).values({
+      target: normalizedTarget,
+      purpose,
+      codeHash,
+      expiresAt,
+    });
+
+    // Never return verification codes in HTTP responses in production.
+    const allowPreviewCode = process.env.NODE_ENV !== 'production' && !smtpConfigured;
+    if (process.env.NODE_ENV === 'production' && !smtpConfigured) {
+      return res.status(503).json({
+        sent: false,
+        providerConfigured: false,
+        error:
+          'Email verification service is not configured yet. Configure SMTP settings in the backend environment.',
+      });
+    }
+
+    return res.json({
+      sent: true,
+      expiresInSeconds: 600,
+      providerConfigured: smtpConfigured,
+      message: smtpConfigured
+        ? 'Verification code sent via configured email provider.'
+        : 'Email SMTP provider is not configured in local development. Use the development test code below.',
+      ...(allowPreviewCode ? { previewVerificationCode: code } : {}),
+    });
+  } catch (error) {
+    console.error('Error requesting verification code:', error);
+    return res.status(500).json({ error: 'Could not issue verification code. Please try again.' });
+  }
+});
+
+const registerSchema = z.object({
+  email: z.string().trim().email().max(160),
+  phone: z.string().trim().max(30).optional().default(''),
+  password: z.string().min(8).max(128),
+  confirmPassword: z.string().min(8).max(128),
+  verificationCode: z.string().trim().optional().default(''),
+  country: z.string().trim().min(2).max(64).default('US'),
+  acceptTerms: z.boolean(),
+});
+
+router.post('/register', authRateLimit, async (req, res) => {
+  const parsed = registerSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({
+      error: 'Please complete all required registration fields (password must be at least 8 characters).',
+    });
+  }
+
+  const { email, phone, password, confirmPassword, verificationCode, country, acceptTerms } =
+    parsed.data;
+
+  if (!acceptTerms) {
+    return res.status(400).json({ error: 'You must accept the Terms and Conditions to register.' });
+  }
+  if (password !== confirmPassword) {
+    return res.status(400).json({ error: 'Passwords do not match.' });
+  }
+
+  const normalizedEmail = email.toLowerCase();
+
+  try {
+    const existing = await db
+      .select({ id: users.id })
+      .from(users)
+      .where(eq(users.email, normalizedEmail))
+      .limit(1);
+
+    if (existing.length > 0) {
+      return res.status(409).json({ error: 'An account with this email already exists.' });
+    }
+
+    let emailVerified = false;
+    if (verificationCode) {
+      const codeHash = sha256Hex(`${normalizedEmail}:register:${verificationCode}`);
+      const codeRows = await db
+        .select()
+        .from(verificationCodes)
+        .where(
+          and(
+            eq(verificationCodes.target, normalizedEmail),
+            eq(verificationCodes.purpose, 'register'),
+            eq(verificationCodes.codeHash, codeHash),
+            isNull(verificationCodes.consumedAt),
+            gt(verificationCodes.expiresAt, new Date())
+          )
+        )
+        .orderBy(desc(verificationCodes.createdAt))
+        .limit(1);
+
+      if (codeRows.length === 0) {
+        return res.status(400).json({ error: 'Invalid or expired verification code.' });
+      }
+      await db
+        .update(verificationCodes)
+        .set({ consumedAt: new Date() })
+        .where(eq(verificationCodes.id, codeRows[0].id));
+      emailVerified = true;
+    }
+
+    const passwordHash = await hashPassword(password);
+    const uid = `local_${generateSecureToken(16)}`;
+    const accountNumber = generateAccountNumber();
+
+    const [created] = await db
+      .insert(users)
+      .values({
+        uid,
+        accountNumber,
+        email: normalizedEmail,
+        phone: phone || null,
+        passwordHash,
+        emailVerified,
+        country,
+        language: 'en',
+        theme: 'light',
+      })
+      .returning();
+
+    await provisionUserResources(created.id, normalizedEmail.split('@')[0]);
+
+    const rawToken = `ax_${generateSecureToken(32)}`;
+    const tokenHash = sha256Hex(rawToken);
+    const expiresAt = new Date(Date.now() + SESSION_TTL_MS);
+
+    await db.insert(sessions).values({
+      userId: created.id,
+      tokenHash,
+      deviceInfo: (req.headers['user-agent'] || 'Web Browser').slice(0, 180),
+      ipAddress: getClientIp(req),
+      expiresAt,
+    });
+
+    await logSecurityEvent({
+      userId: created.id,
+      eventType: 'account_registered',
+      ipAddress: getClientIp(req),
+      userAgent: req.headers['user-agent'] || 'unknown',
+    });
+
+    await logAudit({
+      userId: created.id,
+      action: 'register',
+      resourceType: 'user',
+      resourceId: created.accountNumber,
+    });
+
+    return res.status(201).json({
+      token: rawToken,
+      expiresAt: expiresAt.toISOString(),
+      user: {
+        id: created.id,
+        uid: created.uid,
+        accountNumber: created.accountNumber,
+        email: created.email,
+        phone: created.phone,
+        emailVerified: created.emailVerified,
+        twoFactorEnabled: created.twoFactorEnabled,
+        country: created.country,
+        language: created.language,
+        theme: created.theme,
+      },
+    });
+  } catch (error) {
+    console.error('Registration error:', error);
+    return res.status(500).json({ error: 'Registration failed. Please try again.' });
+  }
+});
+
+const loginSchema = z.object({
+  email: z.string().trim().email(),
+  password: z.string().min(1).max(128),
+  totpCode: z.string().trim().optional(),
+});
+
+router.post('/login', authRateLimit, async (req, res) => {
+  const parsed = loginSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Please enter a valid email and password.' });
+  }
+
+  const { email, password, totpCode } = parsed.data;
+  const normalizedEmail = email.toLowerCase();
+
+  try {
+    const found = await db
+      .select()
+      .from(users)
+      .where(eq(users.email, normalizedEmail))
+      .limit(1);
+
+    const user = found[0];
+    if (!user || !user.passwordHash) {
+      return res.status(401).json({ error: 'Invalid email or password.' });
+    }
+
+    const valid = await verifyPassword(password, user.passwordHash);
+    if (!valid) {
+      await logSecurityEvent({
+        userId: user.id,
+        eventType: 'login_failed',
+        ipAddress: getClientIp(req),
+        userAgent: req.headers['user-agent'] || 'unknown',
+      });
+      return res.status(401).json({ error: 'Invalid email or password.' });
+    }
+
+    if (user.twoFactorEnabled && user.twoFactorSecret) {
+      if (!totpCode) {
+        return res.status(200).json({
+          requiresTwoFactor: true,
+          message: 'Please enter your 6-digit authenticator code.',
+        });
+      }
+      const totpOk = verifyTotpCode(user.twoFactorSecret, totpCode);
+      if (!totpOk) {
+        return res.status(401).json({ error: 'Invalid two-factor authentication code.' });
+      }
+    }
+
+    await provisionUserResources(user.id);
+
+    const rawToken = `ax_${generateSecureToken(32)}`;
+    const tokenHash = sha256Hex(rawToken);
+    const expiresAt = new Date(Date.now() + SESSION_TTL_MS);
+
+    await db.insert(sessions).values({
+      userId: user.id,
+      tokenHash,
+      deviceInfo: (req.headers['user-agent'] || 'Web Browser').slice(0, 180),
+      ipAddress: getClientIp(req),
+      expiresAt,
+    });
+
+    await logSecurityEvent({
+      userId: user.id,
+      eventType: 'login_success',
+      ipAddress: getClientIp(req),
+      userAgent: req.headers['user-agent'] || 'unknown',
+    });
+
+    return res.json({
+      token: rawToken,
+      expiresAt: expiresAt.toISOString(),
+      user: {
+        id: user.id,
+        uid: user.uid,
+        accountNumber: user.accountNumber,
+        email: user.email,
+        phone: user.phone,
+        emailVerified: user.emailVerified,
+        twoFactorEnabled: user.twoFactorEnabled,
+        country: user.country,
+        language: user.language,
+        theme: user.theme,
+      },
+    });
+  } catch (error) {
+    console.error('Login error:', error);
+    return res.status(500).json({ error: 'Sign in failed. Please try again.' });
+  }
+});
+
+router.post('/firebase-sync', requireAuth, async (req: AuthRequest, res) => {
+  const user = req.authUser!;
+  await logSecurityEvent({
+    userId: user.id,
+    eventType: 'google_signin_sync',
+    ipAddress: getClientIp(req),
+    userAgent: req.headers['user-agent'] || 'unknown',
+  });
+  return res.json({ user });
+});
+
+router.post('/logout', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    if (req.authUser?.sessionId) {
+      await db
+        .update(sessions)
+        .set({ revokedAt: new Date() })
+        .where(eq(sessions.id, req.authUser.sessionId));
+    }
+    await logSecurityEvent({
+      userId: req.authUser!.id,
+      eventType: 'logout',
+      ipAddress: getClientIp(req),
+      userAgent: req.headers['user-agent'] || 'unknown',
+    });
+    return res.json({ ok: true });
+  } catch (error) {
+    console.error('Logout error:', error);
+    return res.status(500).json({ error: 'Logout failed.' });
+  }
+});
+
+router.post('/verify-email', requireAuth, async (req: AuthRequest, res) => {
+  const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
+  if (!/^\d{6}$/.test(code)) {
+    return res.status(400).json({ error: 'Please enter the 6-digit verification code.' });
+  }
+
+  try {
+    const email = req.authUser!.email.toLowerCase();
+    const codeHash = sha256Hex(`${email}:verify_email:${code}`);
+    const match = await db
+      .select()
+      .from(verificationCodes)
+      .where(
+        and(
+          eq(verificationCodes.target, email),
+          eq(verificationCodes.purpose, 'verify_email'),
+          eq(verificationCodes.codeHash, codeHash),
+          isNull(verificationCodes.consumedAt),
+          gt(verificationCodes.expiresAt, new Date())
+        )
+      )
+      .limit(1);
+
+    if (match.length === 0) {
+      return res.status(400).json({ error: 'Invalid or expired verification code.' });
+    }
+
+    await db
+      .update(verificationCodes)
+      .set({ consumedAt: new Date() })
+      .where(eq(verificationCodes.id, match[0].id));
+
+    await db
+      .update(users)
+      .set({ emailVerified: true, updatedAt: new Date() })
+      .where(eq(users.id, req.authUser!.id));
+
+    await logSecurityEvent({
+      userId: req.authUser!.id,
+      eventType: 'email_verified',
+      ipAddress: getClientIp(req),
+      userAgent: req.headers['user-agent'] || 'unknown',
+    });
+
+    return res.json({ verified: true });
+  } catch (error) {
+    console.error('Verify email error:', error);
+    return res.status(500).json({ error: 'Verification failed.' });
+  }
+});
+
+router.post('/forgot-password', authRateLimit, async (req, res) => {
+  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  if (!email || !email.includes('@')) {
+    return res.status(400).json({ error: 'Please enter a valid email address.' });
+  }
+
+  try {
+    const found = await db.select().from(users).where(eq(users.email, email)).limit(1);
+    const smtpConfigured = Boolean(process.env.SMTP_HOST && process.env.SMTP_USER);
+    let previewCode: string | undefined;
+
+    if (found.length > 0) {
+      const code = generateNumericCode(6);
+      const codeHash = sha256Hex(`${email}:reset_password:${code}`);
+      await db.insert(verificationCodes).values({
+        userId: found[0].id,
+        target: email,
+        purpose: 'reset_password',
+        codeHash,
+        expiresAt: new Date(Date.now() + 15 * 60 * 1000),
+      });
+      if (process.env.NODE_ENV !== 'production' && !smtpConfigured) {
+        previewCode = code;
+      }
+    }
+
+    if (process.env.NODE_ENV === 'production' && !smtpConfigured) {
+      return res.status(503).json({
+        ok: false,
+        error:
+          'Password reset email delivery requires an authorized SMTP provider configuration.',
+      });
+    }
+
+    return res.json({
+      ok: true,
+      message:
+        'If an account exists for that email, a password reset verification code has been issued.',
+      ...(previewCode ? { previewResetCode: previewCode } : {}),
+    });
+  } catch (error) {
+    console.error('Forgot password error:', error);
+    return res.status(500).json({ error: 'Unable to process reset request.' });
+  }
+});
+
+const resetPasswordSchema = z.object({
+  email: z.string().trim().email(),
+  code: z.string().trim().regex(/^\d{6}$/),
+  newPassword: z.string().min(8).max(128),
+});
+
+router.post('/reset-password', authRateLimit, async (req, res) => {
+  const parsed = resetPasswordSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Please enter a valid email, 6-digit code, and new password (8+ chars).' });
+  }
+  const { email, code, newPassword } = parsed.data;
+  const normalizedEmail = email.toLowerCase();
+
+  try {
+    const codeHash = sha256Hex(`${normalizedEmail}:reset_password:${code}`);
+    const match = await db
+      .select()
+      .from(verificationCodes)
+      .where(
+        and(
+          eq(verificationCodes.target, normalizedEmail),
+          eq(verificationCodes.purpose, 'reset_password'),
+          eq(verificationCodes.codeHash, codeHash),
+          isNull(verificationCodes.consumedAt),
+          gt(verificationCodes.expiresAt, new Date())
+        )
+      )
+      .limit(1);
+
+    if (match.length === 0) {
+      return res.status(400).json({ error: 'Invalid or expired reset code.' });
+    }
+
+    const userRows = await db
+      .select()
+      .from(users)
+      .where(eq(users.email, normalizedEmail))
+      .limit(1);
+
+    if (userRows.length === 0) {
+      return res.status(400).json({ error: 'Invalid reset request.' });
+    }
+
+    const passwordHash = await hashPassword(newPassword);
+    await db
+      .update(users)
+      .set({ passwordHash, updatedAt: new Date() })
+      .where(eq(users.id, userRows[0].id));
+
+    await db
+      .update(verificationCodes)
+      .set({ consumedAt: new Date() })
+      .where(eq(verificationCodes.id, match[0].id));
+
+    await db
+      .update(sessions)
+      .set({ revokedAt: new Date() })
+      .where(eq(sessions.userId, userRows[0].id));
+
+    await logSecurityEvent({
+      userId: userRows[0].id,
+      eventType: 'password_reset',
+      ipAddress: getClientIp(req),
+      userAgent: req.headers['user-agent'] || 'unknown',
+    });
+
+    return res.json({ ok: true, message: 'Password updated. Please sign in with your new password.' });
+  } catch (error) {
+    console.error('Reset password error:', error);
+    return res.status(500).json({ error: 'Password reset failed.' });
+  }
+});
+
+router.post('/change-password', requireAuth, async (req: AuthRequest, res) => {
+  const currentPassword = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
+  const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+  if (newPassword.length < 8) {
+    return res.status(400).json({ error: 'New password must be at least 8 characters.' });
+  }
+
+  try {
+    const [user] = await db.select().from(users).where(eq(users.id, req.authUser!.id)).limit(1);
+    if (!user) return res.status(404).json({ error: 'Account not found.' });
+
+    if (user.passwordHash) {
+      const ok = await verifyPassword(currentPassword, user.passwordHash);
+      if (!ok) {
+        return res.status(400).json({ error: 'Current password is incorrect.' });
+      }
+    }
+
+    const nextHash = await hashPassword(newPassword);
+    await db
+      .update(users)
+      .set({ passwordHash: nextHash, updatedAt: new Date() })
+      .where(eq(users.id, user.id));
+
+    await logSecurityEvent({
+      userId: user.id,
+      eventType: 'password_changed',
+      ipAddress: getClientIp(req),
+      userAgent: req.headers['user-agent'] || 'unknown',
+    });
+
+    return res.json({ ok: true });
+  } catch (error) {
+    console.error('Change password error:', error);
+    return res.status(500).json({ error: 'Failed to update password.' });
+  }
+});
+
+router.post('/2fa/setup', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const secret = generateTotpSecret(20);
+    await db
+      .update(users)
+      .set({ twoFactorSecret: secret, updatedAt: new Date() })
+      .where(eq(users.id, req.authUser!.id));
+
+    const label = encodeURIComponent(`AurexExchange:${req.authUser!.email}`);
+    const otpauthUrl = `otpauth://totp/${label}?secret=${secret}&issuer=AurexExchange`;
+    return res.json({ secret, otpauthUrl });
+  } catch (error) {
+    console.error('2FA setup error:', error);
+    return res.status(500).json({ error: 'Could not initialize 2FA.' });
+  }
+});
+
+router.post('/2fa/enable', requireAuth, async (req: AuthRequest, res) => {
+  const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
+  try {
+    const [user] = await db.select().from(users).where(eq(users.id, req.authUser!.id)).limit(1);
+    if (!user?.twoFactorSecret) {
+      return res.status(400).json({ error: 'Please initialize 2FA setup first.' });
+    }
+    if (!verifyTotpCode(user.twoFactorSecret, code)) {
+      return res.status(400).json({ error: 'Invalid 6-digit authenticator code.' });
+    }
+
+    await db
+      .update(users)
+      .set({ twoFactorEnabled: true, updatedAt: new Date() })
+      .where(eq(users.id, user.id));
+
+    await logSecurityEvent({
+      userId: user.id,
+      eventType: 'two_factor_enabled',
+      ipAddress: getClientIp(req),
+      userAgent: req.headers['user-agent'] || 'unknown',
+    });
+
+    return res.json({ enabled: true });
+  } catch (error) {
+    console.error('2FA enable error:', error);
+    return res.status(500).json({ error: 'Failed to enable 2FA.' });
+  }
+});
+
+router.post('/2fa/disable', requireAuth, async (req: AuthRequest, res) => {
+  const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
+  try {
+    const [user] = await db.select().from(users).where(eq(users.id, req.authUser!.id)).limit(1);
+    if (!user?.twoFactorSecret || !verifyTotpCode(user.twoFactorSecret, code)) {
+      return res.status(400).json({ error: 'Invalid 6-digit authenticator code.' });
+    }
+    await db
+      .update(users)
+      .set({ twoFactorEnabled: false, twoFactorSecret: null, updatedAt: new Date() })
+      .where(eq(users.id, user.id));
+
+    await logSecurityEvent({
+      userId: user.id,
+      eventType: 'two_factor_disabled',
+      ipAddress: getClientIp(req),
+      userAgent: req.headers['user-agent'] || 'unknown',
+    });
+
+    return res.json({ enabled: false });
+  } catch (error) {
+    console.error('2FA disable error:', error);
+    return res.status(500).json({ error: 'Failed to disable 2FA.' });
+  }
+});
+
+export default router;

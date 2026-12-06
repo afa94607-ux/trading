@@ -1,0 +1,352 @@
+import { Router } from 'express';
+import { z } from 'zod';
+import { and, desc, eq, isNull } from 'drizzle-orm';
+import { db } from '../../src/db/index.ts';
+import {
+  users,
+  userProfiles,
+  practiceWallets,
+  ledgerEntries,
+  depositRecords,
+  withdrawalRecords,
+  securityEvents,
+  sessions,
+} from '../../src/db/schema.ts';
+import { requireAuth, getClientIp, type AuthRequest } from '../middleware/auth.ts';
+import { getUserAccountSummary } from '../services/tradingEngine.ts';
+import { addDec, mulDec, subDec, fromFixedInt, toFixedInt } from '../services/decimal.ts';
+import { generateRecordCode } from '../security/crypto.ts';
+import { maskEmail, logSecurityEvent, logAudit, INITIAL_PRACTICE_USDT } from '../database/users.ts';
+
+const router = Router();
+
+router.get('/profile', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const [user] = await db.select().from(users).where(eq(users.id, req.authUser!.id)).limit(1);
+    const [profile] = await db
+      .select()
+      .from(userProfiles)
+      .where(eq(userProfiles.userId, req.authUser!.id))
+      .limit(1);
+
+    if (!user) return res.status(404).json({ error: 'Account not found.' });
+
+    return res.json({
+      profile: {
+        id: user.id,
+        uid: user.uid,
+        accountNumber: user.accountNumber,
+        email: user.email,
+        maskedEmail: maskEmail(user.email),
+        phone: user.phone,
+        emailVerified: user.emailVerified,
+        twoFactorEnabled: user.twoFactorEnabled,
+        country: user.country,
+        language: user.language,
+        theme: user.theme,
+        displayName: profile?.displayName || user.email.split('@')[0],
+        avatarUrl: profile?.avatarUrl || null,
+        preferredCurrency: profile?.preferredCurrency || 'USDT',
+        notificationsEnabled: profile?.notificationsEnabled ?? true,
+        priceAlertsEnabled: profile?.priceAlertsEnabled ?? true,
+        securityAlertsEnabled: profile?.securityAlertsEnabled ?? true,
+        createdAt: user.createdAt,
+      },
+    });
+  } catch (error) {
+    console.error('Get profile error:', error);
+    return res.status(500).json({ error: 'Unable to load account profile.' });
+  }
+});
+
+const updateProfileSchema = z.object({
+  displayName: z.string().trim().max(80).optional(),
+  phone: z.string().trim().max(30).optional(),
+  country: z.string().trim().max(64).optional(),
+  language: z.enum(['en', 'zh-CN', 'zh-TW', 'km', 'th', 'vi', 'ko', 'ja']).optional(),
+  theme: z.enum(['light', 'dark']).optional(),
+  notificationsEnabled: z.boolean().optional(),
+  priceAlertsEnabled: z.boolean().optional(),
+  securityAlertsEnabled: z.boolean().optional(),
+});
+
+router.patch('/profile', requireAuth, async (req: AuthRequest, res) => {
+  const parsed = updateProfileSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid profile settings.' });
+  }
+  const d = parsed.data;
+  try {
+    const userUpdates: Record<string, unknown> = { updatedAt: new Date() };
+    if (d.phone !== undefined) userUpdates.phone = d.phone || null;
+    if (d.country !== undefined) userUpdates.country = d.country;
+    if (d.language !== undefined) userUpdates.language = d.language;
+    if (d.theme !== undefined) userUpdates.theme = d.theme;
+
+    await db.update(users).set(userUpdates).where(eq(users.id, req.authUser!.id));
+
+    const profUpdates: Record<string, unknown> = { updatedAt: new Date() };
+    if (d.displayName !== undefined) profUpdates.displayName = d.displayName;
+    if (d.notificationsEnabled !== undefined) profUpdates.notificationsEnabled = d.notificationsEnabled;
+    if (d.priceAlertsEnabled !== undefined) profUpdates.priceAlertsEnabled = d.priceAlertsEnabled;
+    if (d.securityAlertsEnabled !== undefined) profUpdates.securityAlertsEnabled = d.securityAlertsEnabled;
+
+    await db
+      .insert(userProfiles)
+      .values({
+        userId: req.authUser!.id,
+        displayName: d.displayName ?? '',
+        notificationsEnabled: d.notificationsEnabled ?? true,
+        priceAlertsEnabled: d.priceAlertsEnabled ?? true,
+        securityAlertsEnabled: d.securityAlertsEnabled ?? true,
+      })
+      .onConflictDoUpdate({
+        target: userProfiles.userId,
+        set: profUpdates,
+      });
+
+    return res.json({ ok: true });
+  } catch (error) {
+    console.error('Update profile error:', error);
+    return res.status(500).json({ error: 'Unable to update profile.' });
+  }
+});
+
+router.get('/balance', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const summary = await getUserAccountSummary(req.authUser!.id);
+    return res.json({ balance: summary });
+  } catch (error) {
+    console.error('Balance error:', error);
+    return res.status(500).json({ error: 'Unable to calculate account balance.' });
+  }
+});
+
+// Dedicated Practice-Credit Management (Paper-trading only; never represented as withdrawable funds)
+const practiceCreditSchema = z.object({
+  action: z.enum(['topup', 'reset']),
+  amount: z.number().min(100).max(500000).optional(),
+});
+
+router.post('/practice-credits', requireAuth, async (req: AuthRequest, res) => {
+  const parsed = practiceCreditSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid practice credit request (amount 100 – 500,000 USDT).' });
+  }
+
+  try {
+    const result = await db.transaction(async (tx) => {
+      const rows = await tx
+        .select()
+        .from(practiceWallets)
+        .where(
+          and(eq(practiceWallets.userId, req.authUser!.id), eq(practiceWallets.currency, 'USDT'))
+        )
+        .for('update');
+      const wallet = rows[0];
+      if (!wallet) throw new Error('Practice wallet not found.');
+
+      let nextAvailable: string;
+      let delta: string;
+      let descText: string;
+
+      if (parsed.data.action === 'reset') {
+        nextAvailable = INITIAL_PRACTICE_USDT;
+        delta = subDec(INITIAL_PRACTICE_USDT, wallet.availableBalance);
+        descText = 'Reset paper-trading USDT practice balance to 100,000.00 USDT';
+      } else {
+        const grant = (parsed.data.amount ?? 10000).toFixed(8);
+        nextAvailable = addDec(wallet.availableBalance, grant);
+        delta = grant;
+        descText = `Added ${Number(grant).toFixed(2)} virtual USDT practice credits (non-withdrawable)`;
+      }
+
+      await tx
+        .update(practiceWallets)
+        .set({ availableBalance: nextAvailable, updatedAt: new Date() })
+        .where(eq(practiceWallets.id, wallet.id));
+
+      const refCode = generateRecordCode('PRC');
+      await tx.insert(ledgerEntries).values({
+        userId: req.authUser!.id,
+        currency: 'USDT',
+        entryType: 'practice_topup',
+        amount: delta,
+        balanceAfter: nextAvailable,
+        referenceType: 'practice_credit',
+        referenceId: refCode,
+        description: descText,
+      });
+
+      await tx.insert(depositRecords).values({
+        recordCode: refCode,
+        userId: req.authUser!.id,
+        method: 'practice_grant',
+        currency: 'USDT',
+        network: 'PAPER-SANDBOX',
+        amount: parsed.data.action === 'reset' ? INITIAL_PRACTICE_USDT : (parsed.data.amount ?? 10000).toFixed(8),
+        referenceNote: descText,
+        status: 'completed_practice',
+        mode: 'paper',
+      });
+
+      return { availableBalance: fromFixedInt(toFixedInt(nextAvailable), 2), referenceCode: refCode };
+    });
+
+    await logAudit({
+      userId: req.authUser!.id,
+      action: 'practice_credit_adjustment',
+      resourceType: 'wallet',
+      resourceId: result.referenceCode,
+      details: parsed.data,
+    });
+
+    return res.json(result);
+  } catch (error: any) {
+    return res.status(400).json({ error: error?.message || 'Unable to update practice credits.' });
+  }
+});
+
+router.get('/transactions', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const [ledger, deposits, withdrawals] = await Promise.all([
+      db
+        .select()
+        .from(ledgerEntries)
+        .where(eq(ledgerEntries.userId, req.authUser!.id))
+        .orderBy(desc(ledgerEntries.createdAt))
+        .limit(100),
+      db
+        .select()
+        .from(depositRecords)
+        .where(eq(depositRecords.userId, req.authUser!.id))
+        .orderBy(desc(depositRecords.createdAt))
+        .limit(50),
+      db
+        .select()
+        .from(withdrawalRecords)
+        .where(eq(withdrawalRecords.userId, req.authUser!.id))
+        .orderBy(desc(withdrawalRecords.createdAt))
+        .limit(50),
+    ]);
+
+    return res.json({ ledger, deposits, withdrawals });
+  } catch (error) {
+    console.error('Transactions error:', error);
+    return res.status(500).json({ error: 'Unable to load transaction history.' });
+  }
+});
+
+// Deposit interface endpoint: real funds disabled; records transparent paper-trading simulation log only
+router.post('/deposits', requireAuth, async (req: AuthRequest, res) => {
+  return res.status(403).json({
+    error:
+      'Real-money deposits are disabled in paper-trading mode. No custody or payment provider is connected yet. Use Practice Credit Management to add virtual paper-trading credits.',
+    mode: 'paper_only',
+  });
+});
+
+// Withdrawal interface endpoint: real withdrawals strictly disabled
+const withdrawalPreviewSchema = z.object({
+  method: z.enum(['crypto', 'bank']),
+  currency: z.string().min(2).max(12),
+  network: z.string().min(2).max(32),
+  amount: z.number().positive(),
+  destinationAddress: z.string().min(6).max(160),
+});
+
+router.post('/withdrawals', requireAuth, async (req: AuthRequest, res) => {
+  const parsed = withdrawalPreviewSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Please enter a valid amount and destination address.' });
+  }
+  const { method, currency, network, amount, destinationAddress } = parsed.data;
+  const amountStr = amount.toFixed(8);
+  const feeStr = mulDec(amountStr, '0.005'); // 0.5% transparent fee display
+  const netStr = subDec(amountStr, feeStr);
+
+  // Record a clearly marked cancelled/disabled audit record or simply reject cleanly
+  await db.insert(withdrawalRecords).values({
+    recordCode: generateRecordCode('WDR'),
+    userId: req.authUser!.id,
+    method,
+    currency,
+    network,
+    destinationAddress: destinationAddress.slice(0, 120),
+    amount: amountStr,
+    feeAmount: feeStr,
+    netAmount: netStr,
+    status: 'cancelled',
+    mode: 'paper_disabled',
+  });
+
+  return res.status(403).json({
+    error:
+      'Real withdrawals are disabled in paper-trading mode. Practice balances are virtual simulation credits and cannot be withdrawn as real cryptocurrency or fiat.',
+    mode: 'paper_only',
+  });
+});
+
+router.get('/security', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const [events, activeSessions] = await Promise.all([
+      db
+        .select()
+        .from(securityEvents)
+        .where(eq(securityEvents.userId, req.authUser!.id))
+        .orderBy(desc(securityEvents.createdAt))
+        .limit(50),
+      db
+        .select({
+          id: sessions.id,
+          deviceInfo: sessions.deviceInfo,
+          ipAddress: sessions.ipAddress,
+          expiresAt: sessions.expiresAt,
+          createdAt: sessions.createdAt,
+        })
+        .from(sessions)
+        .where(and(eq(sessions.userId, req.authUser!.id), isNull(sessions.revokedAt)))
+        .orderBy(desc(sessions.createdAt))
+        .limit(20),
+    ]);
+
+    return res.json({
+      events,
+      sessions: activeSessions.map((s) => ({
+        ...s,
+        isCurrent: s.id === req.authUser?.sessionId,
+      })),
+    });
+  } catch (error) {
+    console.error('Security info error:', error);
+    return res.status(500).json({ error: 'Unable to load security activity.' });
+  }
+});
+
+router.post('/sessions/:id/revoke', requireAuth, async (req: AuthRequest, res) => {
+  const sessionId = Number(req.params.id);
+  if (!Number.isInteger(sessionId) || sessionId <= 0) {
+    return res.status(400).json({ error: 'Invalid session ID.' });
+  }
+  try {
+    await db
+      .update(sessions)
+      .set({ revokedAt: new Date() })
+      .where(and(eq(sessions.id, sessionId), eq(sessions.userId, req.authUser!.id)));
+
+    await logSecurityEvent({
+      userId: req.authUser!.id,
+      eventType: 'session_revoked',
+      ipAddress: getClientIp(req),
+      userAgent: req.headers['user-agent'] || 'unknown',
+      metadata: { revokedSessionId: sessionId },
+    });
+
+    return res.json({ ok: true });
+  } catch (error) {
+    console.error('Revoke session error:', error);
+    return res.status(500).json({ error: 'Unable to revoke device session.' });
+  }
+});
+
+export default router;

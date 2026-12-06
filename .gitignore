@@ -1,0 +1,43 @@
+# Dependencies
+node_modules/
+
+# Build & Coverage Outputs
+dist/
+build/
+coverage/
+.wrangler/
+.aistudio/
+
+# Keep Admin Panel strictly separate from Trading Page repository
+admin-panel/
+
+# Environment & Secrets (allow .env.example)
+.env
+.env.*
+!.env.example
+
+# Private Keys, Certificates & Credentials
+*.pem
+*.key
+*.p12
+*.pfx
+*credentials*.json
+*service-account*.json
+
+# Local Database & Backup Files
+*.db
+*.sqlite
+*.sqlite3
+*.sql.bak
+
+# Logs, Archives & Temporary Files
+*.log
+npm-debug.log*
+*.zip
+!trading.zip
+!admintading.zip
+*.tar.gz
+tmp/
+temp/
+.DS_Store
+Thumbs.db
