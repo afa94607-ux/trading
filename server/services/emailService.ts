@@ -6,32 +6,38 @@ export interface EmailConfigStatus {
   configured: boolean;
   provider: EmailProviderType;
   from: string;
+  fromName: string;
 }
 
 export function getEmailConfigStatus(): EmailConfigStatus {
-  const resendKey = (process.env.RESEND_API_KEY || '').trim();
+  const preferred = (process.env.EMAIL_PROVIDER || '').trim().toLowerCase();
   const brevoKey = (process.env.BREVO_API_KEY || '').trim();
+  const resendKey = (process.env.RESEND_API_KEY || '').trim();
   const smtpHost = (process.env.SMTP_HOST || '').trim();
   const smtpUser = (process.env.SMTP_USER || '').trim();
   const smtpPass = (process.env.SMTP_PASS || '').trim();
 
+  const fromName = (process.env.EMAIL_FROM_NAME || 'Aurex Exchange').trim();
   const from = (
     process.env.EMAIL_FROM ||
     process.env.SMTP_FROM ||
     smtpUser ||
-    'Aurex Exchange <onboarding@resend.dev>'
+    'no-reply@aurex-exchange.local'
   ).trim();
 
-  if (resendKey) {
-    return { configured: true, provider: 'resend', from };
+  if (preferred === 'brevo' && brevoKey && process.env.EMAIL_FROM) {
+    return { configured: true, provider: 'brevo', from, fromName };
   }
-  if (brevoKey) {
-    return { configured: true, provider: 'brevo', from };
+  if (brevoKey && process.env.EMAIL_FROM) {
+    return { configured: true, provider: 'brevo', from, fromName };
+  }
+  if (resendKey) {
+    return { configured: true, provider: 'resend', from, fromName };
   }
   if (smtpHost && smtpUser && smtpPass) {
-    return { configured: true, provider: 'smtp', from };
+    return { configured: true, provider: 'smtp', from, fromName };
   }
-  return { configured: false, provider: 'none', from };
+  return { configured: false, provider: 'none', from, fromName };
 }
 
 function buildVerificationEmailContent(params: {
@@ -138,7 +144,7 @@ export async function sendVerificationEmail(params: {
         Accept: 'application/json',
       },
       body: JSON.stringify({
-        sender: { name: 'Aurex Exchange', email: senderEmail },
+        sender: { name: status.fromName, email: senderEmail },
         to: [{ email: params.to }],
         subject,
         textContent: text,
