@@ -198,17 +198,26 @@ export function LoginPage() {
 }
 
 const COUNTRIES = [
-  'United States',
-  'United Kingdom',
-  'Singapore',
-  'Japan',
-  'South Korea',
-  'Thailand',
-  'Vietnam',
-  'Cambodia',
-  'Germany',
-  'Australia',
-  'Canada',
+  { name: 'Cambodia', code: 'KH', dial: '+855' },
+  { name: 'China', code: 'CN', dial: '+86' },
+  { name: 'United States', code: 'US', dial: '+1' },
+  { name: 'Thailand', code: 'TH', dial: '+66' },
+  { name: 'Vietnam', code: 'VN', dial: '+84' },
+  { name: 'Japan', code: 'JP', dial: '+81' },
+  { name: 'South Korea', code: 'KR', dial: '+82' },
+  { name: 'Singapore', code: 'SG', dial: '+65' },
+  { name: 'Malaysia', code: 'MY', dial: '+60' },
+  { name: 'Indonesia', code: 'ID', dial: '+62' },
+  { name: 'Philippines', code: 'PH', dial: '+63' },
+  { name: 'India', code: 'IN', dial: '+91' },
+  { name: 'Hong Kong', code: 'HK', dial: '+852' },
+  { name: 'Taiwan', code: 'TW', dial: '+886' },
+  { name: 'United Kingdom', code: 'GB', dial: '+44' },
+  { name: 'Australia', code: 'AU', dial: '+61' },
+  { name: 'Canada', code: 'CA', dial: '+1' },
+  { name: 'Germany', code: 'DE', dial: '+49' },
+  { name: 'France', code: 'FR', dial: '+33' },
+  { name: 'United Arab Emirates', code: 'AE', dial: '+971' },
 ];
 
 export function RegisterPage() {
@@ -224,24 +233,39 @@ export function RegisterPage() {
   const [country, setCountry] = useState('United States');
   const [acceptTerms, setAcceptTerms] = useState(false);
   const [codeMessage, setCodeMessage] = useState('');
+  const [cooldown, setCooldown] = useState(0);
+  const [sendingCode, setSendingCode] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+
+  React.useEffect(() => {
+    if (cooldown <= 0) return;
+    const timer = setTimeout(() => setCooldown((c) => Math.max(0, c - 1)), 1000);
+    return () => clearTimeout(timer);
+  }, [cooldown]);
+
+  const selectedCountry = COUNTRIES.find((c) => c.name === country) || COUNTRIES[2];
 
   const handleRequestCode = async () => {
     if (!email.includes('@')) {
       setError('Enter a valid email address before requesting a code.');
       return;
     }
+    if (cooldown > 0 || sendingCode) return;
     setError('');
+    setCodeMessage('');
+    setSendingCode(true);
     try {
       const res = await apiRequest<{
         message: string;
+        cooldownSeconds?: number;
         previewVerificationCode?: string;
       }>('/api/auth/request-code', {
         method: 'POST',
         auth: false,
         body: { target: email, purpose: 'register' },
       });
+      setCooldown(res.cooldownSeconds || 60);
       setCodeMessage(
         res.previewVerificationCode
           ? `${res.message} Preview code: ${res.previewVerificationCode}`
@@ -251,7 +275,12 @@ export function RegisterPage() {
         setVerificationCode(res.previewVerificationCode);
       }
     } catch (err: any) {
+      if (err?.data?.retryAfterSeconds) {
+        setCooldown(Number(err.data.retryAfterSeconds));
+      }
       setError(err?.message || 'Unable to send verification code.');
+    } finally {
+      setSendingCode(false);
     }
   };
 
@@ -343,23 +372,24 @@ export function RegisterPage() {
             />
             <button
               type="button"
+              disabled={cooldown > 0 || sendingCode}
               onClick={handleRequestCode}
-              className="px-3.5 py-2.5 rounded-xl bg-neutral-200 dark:bg-neutral-800 text-xs font-semibold text-[#080808] dark:text-white whitespace-nowrap hover:bg-[#FFD500] hover:text-[#080808] transition-colors"
+              className="px-3.5 py-2.5 rounded-xl bg-neutral-200 dark:bg-neutral-800 text-xs font-semibold text-[#080808] dark:text-white whitespace-nowrap hover:bg-[#FFD500] hover:text-[#080808] transition-colors disabled:opacity-50"
             >
-              Send Code
+              {sendingCode ? 'Sending...' : cooldown > 0 ? `Resend (${cooldown}s)` : 'Send Code'}
             </button>
           </div>
         </div>
 
         <div>
           <label className="block text-xs font-medium text-[#8C929B] mb-1">
-            Phone Number (Optional)
+            Phone Number (Optional — {selectedCountry.dial})
           </label>
           <input
             type="tel"
             value={phone}
             onChange={(e) => setPhone(e.target.value)}
-            placeholder="+1 555 0100"
+            placeholder={`${selectedCountry.dial} ...`}
             className="w-full px-3.5 py-2.5 rounded-xl bg-[#F5F6F8] dark:bg-[#0B0E11] border border-neutral-200 dark:border-neutral-800 text-sm focus:outline-none focus:border-[#FFD500]"
           />
         </div>
@@ -399,8 +429,8 @@ export function RegisterPage() {
             className="w-full px-3.5 py-2.5 rounded-xl bg-[#F5F6F8] dark:bg-[#0B0E11] border border-neutral-200 dark:border-neutral-800 text-sm"
           >
             {COUNTRIES.map((c) => (
-              <option key={c} value={c}>
-                {c}
+              <option key={c.code} value={c.name}>
+                {c.name} ({c.code} {c.dial})
               </option>
             ))}
           </select>

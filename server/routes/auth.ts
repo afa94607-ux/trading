@@ -16,6 +16,7 @@ import {
 } from '../security/crypto.ts';
 import { provisionUserResources, logSecurityEvent, logAudit } from '../database/users.ts';
 import { requireAuth, getClientIp, type AuthRequest } from '../middleware/auth.ts';
+import { getSmtpConfigStatus, sendVerificationEmail } from '../services/emailService.ts';
 
 const router = Router();
 
@@ -24,6 +25,24 @@ const authRateLimit = createRateLimiter({
   max: 30,
   keyPrefix: 'auth',
 });
+
+const failedCodeAttempts = new Map<string, { count: number; resetAt: number }>();
+
+function checkCodeAttemptLimit(key: string): boolean {
+  const entry = failedCodeAttempts.get(key);
+  if (!entry || entry.resetAt <= Date.now()) return true;
+  return entry.count < 5;
+}
+
+function recordFailedCodeAttempt(key: string) {
+  const now = Date.now();
+  const entry = failedCodeAttempts.get(key);
+  if (!entry || entry.resetAt <= now) {
+    failedCodeAttempts.set(key, { count: 1, resetAt: now + 5 * 60 * 1000 });
+  } else {
+    entry.count += 1;
+  }
+}
 
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 
@@ -42,7 +61,7 @@ router.post('/request-code', authRateLimit, async (req, res) => {
 
   try {
     const isPhone = !normalizedTarget.includes('@');
-    const smtpConfigured = Boolean(process.env.SMTP_HOST && process.env.SMTP_USER);
+    const smtpStatus = getSmtpConfigStatus();
     if (isPhone && !process.env.SMS_PROVIDER_KEY) {
       return res.status(400).json({
         error:
@@ -50,20 +69,37 @@ router.post('/request-code', authRateLimit, async (req, res) => {
       });
     }
 
-    const code = generateNumericCode(6);
-    const codeHash = sha256Hex(`${normalizedTarget}:${purpose}:${code}`);
-    const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
+    if (!isPhone && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedTarget)) {
+      return res.status(400).json({ error: 'Please enter a valid email address.' });
+    }
 
-    await db.insert(verificationCodes).values({
-      target: normalizedTarget,
-      purpose,
-      codeHash,
-      expiresAt,
-    });
+    // Enforce 60-second resend cooldown per target+purpose
+    const cooldownCutoff = new Date(Date.now() - 60 * 1000);
+    const recentCodes = await db
+      .select({ createdAt: verificationCodes.createdAt })
+      .from(verificationCodes)
+      .where(
+        and(
+          eq(verificationCodes.target, normalizedTarget),
+          eq(verificationCodes.purpose, purpose),
+          gt(verificationCodes.createdAt, cooldownCutoff)
+        )
+      )
+      .orderBy(desc(verificationCodes.createdAt))
+      .limit(1);
 
-    // Never return verification codes in HTTP responses in production.
-    const allowPreviewCode = process.env.NODE_ENV !== 'production' && !smtpConfigured;
-    if (process.env.NODE_ENV === 'production' && !smtpConfigured) {
+    if (recentCodes.length > 0) {
+      const waitSec = Math.max(
+        1,
+        Math.ceil((recentCodes[0].createdAt.getTime() + 60_000 - Date.now()) / 1000)
+      );
+      return res.status(429).json({
+        error: `Please wait ${waitSec} seconds before requesting another verification code.`,
+        retryAfterSeconds: waitSec,
+      });
+    }
+
+    if (process.env.NODE_ENV === 'production' && !smtpStatus.configured) {
       return res.status(503).json({
         sent: false,
         providerConfigured: false,
@@ -72,14 +108,49 @@ router.post('/request-code', authRateLimit, async (req, res) => {
       });
     }
 
+    const code = generateNumericCode(6);
+    const codeHash = sha256Hex(`${normalizedTarget}:${purpose}:${code}`);
+    const expiresAt = new Date(Date.now() + 5 * 60 * 1000); // 5 minutes
+
+    await db.insert(verificationCodes).values({
+      target: normalizedTarget,
+      purpose,
+      codeHash,
+      expiresAt,
+    });
+
+    if (smtpStatus.configured) {
+      try {
+        await sendVerificationEmail({
+          to: normalizedTarget,
+          code,
+          purpose,
+        });
+      } catch (mailErr) {
+        console.error('SMTP delivery failed for verification email:', mailErr instanceof Error ? mailErr.message : 'unknown error');
+        return res.status(502).json({
+          sent: false,
+          providerConfigured: true,
+          error: 'Failed to send verification email via SMTP. Please check your email address or SMTP configuration.',
+        });
+      }
+      return res.json({
+        sent: true,
+        expiresInSeconds: 300,
+        cooldownSeconds: 60,
+        providerConfigured: true,
+        message: 'Verification code sent to your email address. Valid for 5 minutes.',
+      });
+    }
+
+    // Local development fallback when SMTP is not yet configured
     return res.json({
       sent: true,
-      expiresInSeconds: 600,
-      providerConfigured: smtpConfigured,
-      message: smtpConfigured
-        ? 'Verification code sent via configured email provider.'
-        : 'Email SMTP provider is not configured in local development. Use the development test code below.',
-      ...(allowPreviewCode ? { previewVerificationCode: code } : {}),
+      expiresInSeconds: 300,
+      cooldownSeconds: 60,
+      providerConfigured: false,
+      message: 'Local development mode (SMTP not configured). Use the test verification code below.',
+      previewVerificationCode: code,
     });
   } catch (error) {
     console.error('Error requesting verification code:', error);
@@ -129,7 +200,19 @@ router.post('/register', authRateLimit, async (req, res) => {
     }
 
     let emailVerified = false;
+    const smtpStatus = getSmtpConfigStatus();
+    if ((smtpStatus.configured || process.env.NODE_ENV === 'production') && !verificationCode) {
+      return res.status(400).json({
+        error: 'Please enter the 6-digit email verification code sent to your email.',
+      });
+    }
     if (verificationCode) {
+      const attemptKey = `${normalizedEmail}:register`;
+      if (!checkCodeAttemptLimit(attemptKey)) {
+        return res.status(429).json({
+          error: 'Too many incorrect verification attempts. Please request a new code.',
+        });
+      }
       const codeHash = sha256Hex(`${normalizedEmail}:register:${verificationCode}`);
       const codeRows = await db
         .select()
@@ -147,12 +230,14 @@ router.post('/register', authRateLimit, async (req, res) => {
         .limit(1);
 
       if (codeRows.length === 0) {
+        recordFailedCodeAttempt(attemptKey);
         return res.status(400).json({ error: 'Invalid or expired verification code.' });
       }
       await db
         .update(verificationCodes)
         .set({ consumedAt: new Date() })
         .where(eq(verificationCodes.id, codeRows[0].id));
+      failedCodeAttempts.delete(attemptKey);
       emailVerified = true;
     }
 
