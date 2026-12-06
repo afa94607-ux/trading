@@ -98,6 +98,24 @@ export function requirePermission(permission: string) {
   };
 }
 
+export function requireAnyPermission(permissions: string[]) {
+  return (req: AdminRequest, res: Response, next: NextFunction) => {
+    const admin = req.adminUser;
+    if (!admin) {
+      return res.status(401).json({ error: 'Administrator authentication required.' });
+    }
+    if (
+      admin.permissions.includes('*') ||
+      permissions.some((p) => admin.permissions.includes(p))
+    ) {
+      return next();
+    }
+    return res.status(403).json({
+      error: `Permission denied. Required one of: ${permissions.join(', ')}`,
+    });
+  };
+}
+
 export async function recordAdminAudit(params: {
   adminId: number;
   action: string;

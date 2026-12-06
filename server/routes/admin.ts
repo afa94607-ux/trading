@@ -52,6 +52,7 @@ import {
   type AdminRequest,
   recordAdminAudit,
   requireAdminAuth,
+  requireAnyPermission,
   requirePermission,
 } from '../middleware/adminAuth.ts';
 import { ensurePlatformReferenceData } from '../services/platformBootstrap.ts';
@@ -330,7 +331,19 @@ router.post('/auth/2fa/verify', requireAdminAuth, async (req: AdminRequest, res)
 // 2. DASHBOARD (Real SQL Aggregations Only)
 // ============================================================================
 
-router.get('/dashboard', requireAdminAuth, requirePermission('dashboard:read'), async (req, res) => {
+router.get(
+  '/dashboard',
+  requireAdminAuth,
+  requireAnyPermission([
+    'dashboard.platform.read',
+    'dashboard.users.read',
+    'dashboard.finance.read',
+    'dashboard.risk.read',
+    'dashboard.compliance.read',
+    'dashboard.support.read',
+    'dashboard.audit.read',
+  ]),
+  async (req: AdminRequest, res) => {
   try {
     const pool = createPool();
     let dbConnected = true;
@@ -431,7 +444,11 @@ router.get('/dashboard', requireAdminAuth, requirePermission('dashboard:read'), 
 // 3. USER MANAGEMENT
 // ============================================================================
 
-router.get('/users', requireAdminAuth, requirePermission('users:read'), async (req, res) => {
+router.get(
+  '/users',
+  requireAdminAuth,
+  requireAnyPermission(['users.read', 'compliance.verifications.read', 'users.support.read']),
+  async (req, res) => {
   const search = String(req.query.search || '').trim();
   const limit = Math.min(Number(req.query.limit || 50), 200);
   const offset = Math.max(Number(req.query.offset || 0), 0);
@@ -472,12 +489,20 @@ router.get('/users', requireAdminAuth, requirePermission('users:read'), async (r
   return res.json({ users: rows, limit, offset });
 });
 
-router.get('/users/levels', requireAdminAuth, requirePermission('users:read'), async (_req, res) => {
+router.get(
+  '/users/levels',
+  requireAdminAuth,
+  requireAnyPermission(['users.levels.read', 'users.read']),
+  async (_req, res) => {
   const levels = await db.select().from(userLevels).orderBy(userLevels.id);
   return res.json({ levels });
 });
 
-router.get('/users/:id', requireAdminAuth, requirePermission('users:read'), async (req, res) => {
+router.get(
+  '/users/:id',
+  requireAdminAuth,
+  requireAnyPermission(['users.read', 'compliance.verifications.read', 'users.support.read']),
+  async (req, res) => {
   const userId = Number(req.params.id);
   if (!Number.isInteger(userId)) return res.status(400).json({ error: 'Invalid user ID.' });
 
@@ -510,7 +535,11 @@ router.get('/users/:id', requireAdminAuth, requirePermission('users:read'), asyn
   });
 });
 
-router.patch('/users/:id', requireAdminAuth, requirePermission('users:write'), async (req: AdminRequest, res) => {
+router.patch(
+  '/users/:id',
+  requireAdminAuth,
+  requireAnyPermission(['users.update', 'users.security.manage', 'compliance.verifications.review']),
+  async (req: AdminRequest, res) => {
   const userId = Number(req.params.id);
   const schema = z.object({
     levelCode: z.string().optional(),
@@ -550,7 +579,11 @@ router.patch('/users/:id', requireAdminAuth, requirePermission('users:write'), a
   return res.json({ user: updated });
 });
 
-router.post('/users/:id/note', requireAdminAuth, requirePermission('users:write'), async (req: AdminRequest, res) => {
+router.post(
+  '/users/:id/note',
+  requireAdminAuth,
+  requireAnyPermission(['users.update', 'compliance.verifications.review']),
+  async (req: AdminRequest, res) => {
   const userId = Number(req.params.id);
   const note = String(req.body?.note || '').trim();
   if (!note) return res.status(400).json({ error: 'Note text is required.' });
@@ -572,7 +605,7 @@ router.post('/users/:id/note', requireAdminAuth, requirePermission('users:write'
 // 4. PRODUCT & CATEGORY MANAGEMENT (Syncs to Trading Page)
 // ============================================================================
 
-router.get('/products', requireAdminAuth, requirePermission('products:read'), async (_req, res) => {
+router.get('/products', requireAdminAuth, requirePermission('products.read'), async (_req, res) => {
   const [cats, prods] = await Promise.all([
     db.select().from(productCategories).orderBy(productCategories.displayOrder),
     db.select().from(products).orderBy(products.displayOrder),
@@ -580,7 +613,7 @@ router.get('/products', requireAdminAuth, requirePermission('products:read'), as
   return res.json({ categories: cats, products: prods });
 });
 
-router.patch('/products/:id', requireAdminAuth, requirePermission('products:write'), async (req: AdminRequest, res) => {
+router.patch('/products/:id', requireAdminAuth, requirePermission('products.update'), async (req: AdminRequest, res) => {
   const id = Number(req.params.id);
   const schema = z.object({
     displayName: z.string().min(1).max(80).optional(),
@@ -634,7 +667,7 @@ router.patch('/products/:id', requireAdminAuth, requirePermission('products:writ
 // 5. CONTRACT CONFIGURATION, ORDERS, POSITIONS & SETTLEMENTS
 // ============================================================================
 
-router.get('/contracts', requireAdminAuth, requirePermission('contracts:read'), async (_req, res) => {
+router.get('/contracts', requireAdminAuth, requirePermission('contracts.read'), async (_req, res) => {
   const rows = await db
     .select()
     .from(contractConfigurations)
@@ -642,7 +675,7 @@ router.get('/contracts', requireAdminAuth, requirePermission('contracts:read'), 
   return res.json({ contracts: rows });
 });
 
-router.post('/contracts', requireAdminAuth, requirePermission('contracts:write'), async (req: AdminRequest, res) => {
+router.post('/contracts', requireAdminAuth, requirePermission('contracts.configure'), async (req: AdminRequest, res) => {
   const schema = z.object({
     symbol: z.string().min(1),
     contractType: z.enum(['delivery', 'perpetual', 'usdt_m']),
@@ -707,13 +740,13 @@ router.post('/contracts', requireAdminAuth, requirePermission('contracts:write')
   return res.status(201).json({ contract: created });
 });
 
-router.get('/orders', requireAdminAuth, requirePermission('orders:read'), async (req, res) => {
+router.get('/orders', requireAdminAuth, requirePermission('orders.read'), async (req, res) => {
   const limit = Math.min(Number(req.query.limit || 100), 300);
   const rows = await db.select().from(orders).orderBy(desc(orders.createdAt)).limit(limit);
   return res.json({ orders: rows });
 });
 
-router.get('/positions', requireAdminAuth, requirePermission('positions:read'), async (req, res) => {
+router.get('/positions', requireAdminAuth, requirePermission('positions.read'), async (req, res) => {
   const status = String(req.query.status || '').trim();
   const limit = Math.min(Number(req.query.limit || 100), 300);
   const rows = await db
@@ -725,7 +758,7 @@ router.get('/positions', requireAdminAuth, requirePermission('positions:read'), 
   return res.json({ positions: rows });
 });
 
-router.get('/settlements', requireAdminAuth, requirePermission('settlements:read'), async (req, res) => {
+router.get('/settlements', requireAdminAuth, requirePermission('settlements.read'), async (req, res) => {
   const limit = Math.min(Number(req.query.limit || 100), 300);
   const pool = createPool();
   const result = await pool.query(
@@ -739,7 +772,7 @@ router.get('/settlements', requireAdminAuth, requirePermission('settlements:read
 // 6. SMART TRADING STRATEGIES
 // ============================================================================
 
-router.get('/strategies', requireAdminAuth, requirePermission('strategies:read'), async (_req, res) => {
+router.get('/strategies', requireAdminAuth, requirePermission('smart.read'), async (_req, res) => {
   const [list, stratOrders] = await Promise.all([
     db.select().from(strategies).orderBy(desc(strategies.createdAt)),
     db.select().from(strategyOrders).orderBy(desc(strategyOrders.createdAt)).limit(100),
@@ -747,7 +780,7 @@ router.get('/strategies', requireAdminAuth, requirePermission('strategies:read')
   return res.json({ strategies: list, strategyOrders: stratOrders });
 });
 
-router.post('/strategies', requireAdminAuth, requirePermission('strategies:write'), async (req: AdminRequest, res) => {
+router.post('/strategies', requireAdminAuth, requirePermission('smart.write'), async (req: AdminRequest, res) => {
   const schema = z.object({
     strategyCode: z.string().min(2).max(40),
     name: z.string().min(2).max(80),
@@ -773,12 +806,12 @@ router.post('/strategies', requireAdminAuth, requirePermission('strategies:write
 // 7. RISK MANAGEMENT
 // ============================================================================
 
-router.get('/risk-controls', requireAdminAuth, requirePermission('risk:read'), async (_req, res) => {
+router.get('/risk-controls', requireAdminAuth, requirePermission('risk.read'), async (_req, res) => {
   const rows = await db.select().from(riskControls).orderBy(desc(riskControls.createdAt));
   return res.json({ riskControls: rows });
 });
 
-router.post('/risk-controls', requireAdminAuth, requirePermission('risk:write'), async (req: AdminRequest, res) => {
+router.post('/risk-controls', requireAdminAuth, requirePermission('risk.settings.manage'), async (req: AdminRequest, res) => {
   const schema = z.object({
     scope: z.enum(['global', 'market', 'account']).default('market'),
     targetSymbol: z.string().default('ALL'),
@@ -822,7 +855,7 @@ router.post('/risk-controls', requireAdminAuth, requirePermission('risk:write'),
   return res.status(201).json({ riskControl: created });
 });
 
-router.patch('/risk-controls/:id', requireAdminAuth, requirePermission('risk:write'), async (req: AdminRequest, res) => {
+router.patch('/risk-controls/:id', requireAdminAuth, requirePermission('risk.settings.manage'), async (req: AdminRequest, res) => {
   const id = Number(req.params.id);
   const status = req.body?.status === 'inactive' ? 'inactive' : 'active';
   const [prev] = await db.select().from(riskControls).where(eq(riskControls.id, id)).limit(1);
@@ -844,23 +877,35 @@ router.patch('/risk-controls/:id', requireAdminAuth, requirePermission('risk:wri
 // 8. FINANCIAL MANAGEMENT & LOANS
 // ============================================================================
 
-router.get('/deposits', requireAdminAuth, requirePermission('finance:read'), async (_req, res) => {
+router.get(
+  '/deposits',
+  requireAdminAuth,
+  requireAnyPermission(['finance.deposits.read', 'finance.reports.read']),
+  async (_req, res) => {
   const rows = await db.select().from(depositRecords).orderBy(desc(depositRecords.createdAt)).limit(200);
   return res.json({ deposits: rows });
 });
 
-router.get('/withdrawals', requireAdminAuth, requirePermission('finance:read'), async (_req, res) => {
+router.get(
+  '/withdrawals',
+  requireAdminAuth,
+  requireAnyPermission(['finance.withdrawals.read', 'finance.reports.read']),
+  async (_req, res) => {
   const rows = await db.select().from(withdrawalRecords).orderBy(desc(withdrawalRecords.createdAt)).limit(200);
   return res.json({ withdrawals: rows });
 });
 
-router.get('/ledger', requireAdminAuth, requirePermission('finance:read'), async (req, res) => {
+router.get(
+  '/ledger',
+  requireAdminAuth,
+  requireAnyPermission(['finance.ledger.read', 'finance.reconciliation.read', 'finance.reports.read']),
+  async (req, res) => {
   const limit = Math.min(Number(req.query.limit || 200), 500);
   const rows = await db.select().from(ledgerEntries).orderBy(desc(ledgerEntries.createdAt)).limit(limit);
   return res.json({ ledgerEntries: rows });
 });
 
-router.get('/loans', requireAdminAuth, requirePermission('loans:read'), async (_req, res) => {
+router.get('/loans', requireAdminAuth, requirePermission('loans.finance.read'), async (_req, res) => {
   const [prods, apps, activeLoans, repays] = await Promise.all([
     db.select().from(loanProducts).orderBy(loanProducts.id),
     db.select().from(loanApplications).orderBy(desc(loanApplications.createdAt)).limit(100),
@@ -874,12 +919,12 @@ router.get('/loans', requireAdminAuth, requirePermission('loans:read'), async (_
 // 9. ANNOUNCEMENTS & CONTENT (Syncs to Trading Page)
 // ============================================================================
 
-router.get('/announcements', requireAdminAuth, requirePermission('announcements:read'), async (_req, res) => {
+router.get('/announcements', requireAdminAuth, requirePermission('announcements.read'), async (_req, res) => {
   const rows = await db.select().from(announcements).orderBy(desc(announcements.createdAt));
   return res.json({ announcements: rows });
 });
 
-router.post('/announcements', requireAdminAuth, requirePermission('announcements:write'), async (req: AdminRequest, res) => {
+router.post('/announcements', requireAdminAuth, requirePermission('announcements.write'), async (req: AdminRequest, res) => {
   const schema = z.object({
     title: z.string().min(2).max(200),
     content: z.string().min(2).max(5000),
@@ -910,7 +955,7 @@ router.post('/announcements', requireAdminAuth, requirePermission('announcements
   return res.status(201).json({ announcement: created });
 });
 
-router.patch('/announcements/:id', requireAdminAuth, requirePermission('announcements:write'), async (req: AdminRequest, res) => {
+router.patch('/announcements/:id', requireAdminAuth, requirePermission('announcements.write'), async (req: AdminRequest, res) => {
   const id = Number(req.params.id);
   const status = z.enum(['draft', 'published', 'archived']).safeParse(req.body?.status);
   if (!status.success) return res.status(400).json({ error: 'Invalid status.' });
@@ -939,7 +984,7 @@ router.patch('/announcements/:id', requireAdminAuth, requirePermission('announce
 // 10. SYSTEM SETTINGS (Never expose secret values to frontend)
 // ============================================================================
 
-router.get('/settings', requireAdminAuth, requirePermission('settings:read'), async (_req, res) => {
+router.get('/settings', requireAdminAuth, requirePermission('settings.platform.read'), async (_req, res) => {
   const rows = await db.select().from(platformSettings).orderBy(platformSettings.category, platformSettings.settingKey);
   return res.json({
     settings: rows.map((r) => ({
@@ -954,7 +999,7 @@ router.get('/settings', requireAdminAuth, requirePermission('settings:read'), as
   });
 });
 
-router.patch('/settings', requireAdminAuth, requirePermission('settings:write'), async (req: AdminRequest, res) => {
+router.patch('/settings', requireAdminAuth, requirePermission('settings.platform.write'), async (req: AdminRequest, res) => {
   const schema = z.object({
     category: z.string().min(1),
     settingKey: z.string().min(1),
@@ -1080,8 +1125,17 @@ router.patch('/administrators/:id', requireAdminAuth, requirePermission('*'), as
   if (!prev) {
     return res.status(404).json({ error: 'Administrator not found.' });
   }
-  if (targetId === req.adminUser!.id && parsed.data.status === 'disabled') {
-    return res.status(400).json({ error: 'You cannot disable your own active Super Administrator account.' });
+  if (targetId === req.adminUser!.id && (parsed.data.status === 'disabled' || (parsed.data.roleCode && parsed.data.roleCode !== prev.roleCode))) {
+    return res.status(400).json({ error: 'You cannot disable or change the role of your own active Super Administrator account.' });
+  }
+  if (prev.roleCode === 'super_admin' && (parsed.data.status === 'disabled' || (parsed.data.roleCode && parsed.data.roleCode !== 'super_admin'))) {
+    const activeSuperAdmins = await db
+      .select({ id: administrators.id })
+      .from(administrators)
+      .where(and(eq(administrators.roleCode, 'super_admin'), eq(administrators.status, 'active')));
+    if (activeSuperAdmins.length <= 1) {
+      return res.status(400).json({ error: 'Cannot disable or demote the last active Super Administrator.' });
+    }
   }
 
   const updates: Record<string, unknown> = { updatedAt: new Date() };
@@ -1104,8 +1158,8 @@ router.patch('/administrators/:id', requireAdminAuth, requirePermission('*'), as
       twoFactorEnabled: administrators.twoFactorEnabled,
     });
 
-  // Revoke active sessions if disabled or password reset
-  if (parsed.data.status === 'disabled' || parsed.data.newPassword) {
+  // Revoke active sessions if role changed, disabled, or password reset
+  if (parsed.data.status === 'disabled' || parsed.data.newPassword || (parsed.data.roleCode && parsed.data.roleCode !== prev.roleCode)) {
     await db
       .update(adminSessions)
       .set({ revokedAt: new Date() })
@@ -1129,7 +1183,7 @@ router.patch('/administrators/:id', requireAdminAuth, requirePermission('*'), as
   return res.json({ administrator: updated });
 });
 
-router.get('/roles', requireAdminAuth, requirePermission('dashboard:read'), async (_req, res) => {
+router.get('/roles', requireAdminAuth, requirePermission('*'), async (_req, res) => {
   const rows = await db.select().from(adminRoles).orderBy(adminRoles.id);
   return res.json({
     roles: rows.map((r) => ({
@@ -1139,7 +1193,7 @@ router.get('/roles', requireAdminAuth, requirePermission('dashboard:read'), asyn
   });
 });
 
-router.get('/monitoring', requireAdminAuth, requirePermission('monitoring:read'), async (_req, res) => {
+router.get('/monitoring', requireAdminAuth, requirePermission('monitoring.read'), async (_req, res) => {
   let dbConnected = false;
   try {
     await createPool().query('SELECT 1');
@@ -1163,13 +1217,13 @@ router.get('/monitoring', requireAdminAuth, requirePermission('monitoring:read')
   });
 });
 
-router.get('/audit-logs', requireAdminAuth, requirePermission('audit:read'), async (req, res) => {
+router.get('/audit-logs', requireAdminAuth, requirePermission('audit.read'), async (req, res) => {
   const limit = Math.min(Number(req.query.limit || 200), 500);
   const rows = await db.select().from(auditLogs).orderBy(desc(auditLogs.createdAt)).limit(limit);
   return res.json({ auditLogs: rows });
 });
 
-router.get('/support', requireAdminAuth, requirePermission('support:read'), async (_req, res) => {
+router.get('/support', requireAdminAuth, requirePermission('support.tickets.read'), async (_req, res) => {
   const [tickets, faqList] = await Promise.all([
     db.select().from(supportTickets).orderBy(desc(supportTickets.createdAt)).limit(100),
     db.select().from(faqs).orderBy(faqs.displayOrder),
@@ -1177,7 +1231,7 @@ router.get('/support', requireAdminAuth, requirePermission('support:read'), asyn
   return res.json({ tickets, faqs: faqList });
 });
 
-router.post('/support/faqs', requireAdminAuth, requirePermission('support:write'), async (req: AdminRequest, res) => {
+router.post('/support/faqs', requireAdminAuth, requirePermission('support.faqs.manage'), async (req: AdminRequest, res) => {
   const schema = z.object({
     category: z.string().default('general'),
     question: z.string().min(3),
@@ -1189,8 +1243,12 @@ router.post('/support/faqs', requireAdminAuth, requirePermission('support:write'
   return res.status(201).json({ faq: created });
 });
 
-// Notification helper for Admin Panel
-router.get('/notifications', requireAdminAuth, async (_req, res) => {
+// Notification helper for Admin Panel (filtered by permissions)
+router.get('/notifications', requireAdminAuth, async (req: AdminRequest, res) => {
+  const perms = req.adminUser?.permissions || [];
+  if (!perms.includes('*') && !perms.includes('announcements.read')) {
+    return res.json({ notifications: [] });
+  }
   const rows = await db.select().from(notifications).orderBy(desc(notifications.createdAt)).limit(20);
   return res.json({ notifications: rows });
 });
