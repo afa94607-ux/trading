@@ -37,7 +37,7 @@ CREATE TABLE IF NOT EXISTS admin_roles (
 CREATE TABLE IF NOT EXISTS administrators (
   id SERIAL PRIMARY KEY,
   username TEXT NOT NULL UNIQUE,
-  email TEXT NOT NULL UNIQUE,
+  email TEXT UNIQUE,
   password_hash TEXT NOT NULL,
   role_code TEXT NOT NULL DEFAULT 'read_only_auditor',
   status TEXT NOT NULL DEFAULT 'active',

@@ -413,7 +413,7 @@ export const adminRoles = pgTable('admin_roles', {
 export const administrators = pgTable('administrators', {
   id: serial('id').primaryKey(),
   username: text('username').notNull().unique(),
-  email: text('email').notNull().unique(),
+  email: text('email').unique(),
   passwordHash: text('password_hash').notNull(),
   roleCode: text('role_code').default('read_only_auditor').notNull(),
   isOwner: boolean('is_owner').default(false).notNull(),

@@ -1068,41 +1068,97 @@ router.get('/administrators', requireAdminAuth, requirePermission('*'), async (_
 
 router.post('/administrators', requireAdminAuth, requirePermission('*'), async (req: AdminRequest, res) => {
   const schema = z.object({
-    username: z.string().min(3).max(40),
-    email: z.string().email(),
+    username: z.string().trim().min(3).max(40).regex(/^[a-zA-Z0-9_.-]+$/),
+    email: z.string().trim().email().optional().or(z.literal('')),
     password: z.string().min(10).max(128),
+    confirmPassword: z.string().min(10).max(128).optional(),
     roleCode: z.string().min(2),
+    status: z.enum(['active', 'disabled']).default('active'),
   });
   const parsed = schema.safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error: 'Valid username, email, role, and 10+ char password required.' });
-
-  const passwordHash = await hashPassword(parsed.data.password);
-  const [created] = await db
-    .insert(administrators)
-    .values({
-      username: parsed.data.username.trim(),
-      email: parsed.data.email.trim().toLowerCase(),
-      passwordHash,
-      roleCode: parsed.data.roleCode,
-      status: 'active',
-    })
-    .returning({
-      id: administrators.id,
-      username: administrators.username,
-      email: administrators.email,
-      roleCode: administrators.roleCode,
-      isOwner: administrators.isOwner,
-      status: administrators.status,
+  if (!parsed.success) {
+    return res.status(400).json({
+      error: 'Valid username (3+ chars), role, and password (10+ chars) are required.',
     });
+  }
 
-  await recordAdminAudit({
-    adminId: req.adminUser!.id,
-    action: 'administrator.create',
-    resourceType: 'administrators',
-    resourceId: String(created.id),
-    newValue: { username: created.username, roleCode: created.roleCode },
-  });
-  return res.status(201).json({ administrator: created });
+  if (parsed.data.confirmPassword !== undefined && parsed.data.password !== parsed.data.confirmPassword) {
+    return res.status(400).json({ error: 'Passwords do not match.' });
+  }
+
+  const cleanUsername = parsed.data.username.trim();
+  const cleanEmail = parsed.data.email ? parsed.data.email.trim().toLowerCase() : null;
+
+  try {
+    const [roleExists] = await db
+      .select({ roleCode: adminRoles.roleCode })
+      .from(adminRoles)
+      .where(eq(adminRoles.roleCode, parsed.data.roleCode))
+      .limit(1);
+    if (!roleExists) {
+      return res.status(400).json({ error: 'Invalid administrator role selected.' });
+    }
+
+    const existingUser = await db
+      .select({ id: administrators.id })
+      .from(administrators)
+      .where(ilike(administrators.username, cleanUsername))
+      .limit(1);
+    if (existingUser.length > 0) {
+      return res.status(409).json({ error: 'An administrator with this username already exists.' });
+    }
+
+    if (cleanEmail) {
+      const existingEmail = await db
+        .select({ id: administrators.id })
+        .from(administrators)
+        .where(eq(administrators.email, cleanEmail))
+        .limit(1);
+      if (existingEmail.length > 0) {
+        return res.status(409).json({
+          error: 'An administrator with this email address already exists. Leave email blank or use a different email.',
+        });
+      }
+    }
+
+    const passwordHash = await hashPassword(parsed.data.password);
+    const [created] = await db
+      .insert(administrators)
+      .values({
+        username: cleanUsername,
+        email: cleanEmail,
+        passwordHash,
+        roleCode: parsed.data.roleCode,
+        isOwner: false,
+        status: parsed.data.status,
+      })
+      .returning({
+        id: administrators.id,
+        username: administrators.username,
+        email: administrators.email,
+        roleCode: administrators.roleCode,
+        isOwner: administrators.isOwner,
+        status: administrators.status,
+      });
+
+    await recordAdminAudit({
+      adminId: req.adminUser!.id,
+      action: 'administrator.create',
+      resourceType: 'administrators',
+      resourceId: String(created.id),
+      newValue: { username: created.username, roleCode: created.roleCode, status: created.status },
+    });
+    return res.status(201).json({ administrator: created });
+  } catch (err: any) {
+    const code = err?.code || err?.cause?.code;
+    if (code === '23505') {
+      return res.status(409).json({
+        error: 'An administrator with this username or email already exists.',
+      });
+    }
+    console.error('Create administrator error:', err instanceof Error ? err.message : err);
+    return res.status(500).json({ error: 'Failed to create administrator account.' });
+  }
 });
 
 router.patch('/administrators/:id', requireAdminAuth, requirePermission('*'), async (req: AdminRequest, res) => {

@@ -148,6 +148,14 @@ async function startServer() {
     res.status(404).json({ error: 'API endpoint not found.' });
   });
 
+  // Global error handler so unhandled route errors never crash the Node process (prevents 502)
+  app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    console.error('Unhandled server error:', err instanceof Error ? err.message : err);
+    if (!res.headersSent) {
+      res.status(500).json({ error: 'An unexpected server error occurred. Please try again.' });
+    }
+  });
+
   // Block HTTP access to private export archives, separate admin-panel source, and internal files
   app.use((req, res, next) => {
     const normalizedPath = req.path.toLowerCase();

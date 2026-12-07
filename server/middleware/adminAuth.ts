@@ -7,7 +7,7 @@ import { sha256Hex } from '../security/crypto.ts';
 export interface AuthenticatedAdmin {
   id: number;
   username: string;
-  email: string;
+  email: string | null;
   roleCode: string;
   roleName: string;
   isOwner: boolean;
