@@ -9,6 +9,16 @@
     "binding": "ASSETS",
     "not_found_handling": "single-page-application"
   },
+  "routes": [
+    {
+      "pattern": "aurextrading.app",
+      "custom_domain": true
+    },
+    {
+      "pattern": "www.aurextrading.app",
+      "custom_domain": true
+    }
+  ],
   // Configure a Cloudflare Hyperdrive (PostgreSQL) or D1 binding if hosting database directly on Cloudflare:
   // "hyperdrive": [
   //   {

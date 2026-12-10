@@ -37,6 +37,9 @@ function withSecurityHeaders(res: Response): Response {
 export default {
   async fetch(request: Request, env: WorkerEnv): Promise<Response> {
     const url = new URL(request.url);
+    if (url.hostname === 'www.aurextrading.app') {
+      return Response.redirect(`https://aurextrading.app${url.pathname}${url.search}`, 301);
+    }
     const apiOrigin = normalizeOrigin(env.API_ORIGIN);
 
     // Edge health probe (always responds cleanly even before API_ORIGIN is configured)
