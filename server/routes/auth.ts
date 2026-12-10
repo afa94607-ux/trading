@@ -99,18 +99,48 @@ router.post('/request-code', authRateLimit, async (req, res) => {
       });
     }
 
-    if (process.env.NODE_ENV === 'production' && !emailStatus.configured) {
+    if (!emailStatus.configured) {
       return res.status(503).json({
         sent: false,
         providerConfigured: false,
         error:
-          'Email verification service is not configured yet. Configure RESEND_API_KEY or BREVO_API_KEY (HTTPS port 443) in the backend environment.',
+          'Email verification service is not configured yet. Configure BREVO_API_KEY and EMAIL_FROM in the backend environment.',
       });
     }
 
+    // For password reset, avoid email enumeration if account does not exist
+    if (purpose === 'reset_password') {
+      const existingUser = await db
+        .select({ id: users.id })
+        .from(users)
+        .where(eq(users.email, normalizedTarget))
+        .limit(1);
+      if (existingUser.length === 0) {
+        return res.json({
+          sent: true,
+          expiresInSeconds: 600,
+          cooldownSeconds: 60,
+          providerConfigured: true,
+          message: 'Verification code sent. Please check your inbox.',
+        });
+      }
+    }
+
+    // Invalidate previous unused codes for this target and purpose
+    await db
+      .update(verificationCodes)
+      .set({ consumedAt: new Date() })
+      .where(
+        and(
+          eq(verificationCodes.target, normalizedTarget),
+          eq(verificationCodes.purpose, purpose),
+          isNull(verificationCodes.consumedAt)
+        )
+      );
+
     const code = generateNumericCode(6);
     const codeHash = sha256Hex(`${normalizedTarget}:${purpose}:${code}`);
-    const expiresAt = new Date(Date.now() + 5 * 60 * 1000); // 5 minutes
+    const expiresAt = new Date(Date.now() + 10 * 60 * 1000); // 10 minutes
 
     await db.insert(verificationCodes).values({
       target: normalizedTarget,
@@ -119,39 +149,28 @@ router.post('/request-code', authRateLimit, async (req, res) => {
       expiresAt,
     });
 
-    if (emailStatus.configured) {
-      try {
-        await sendVerificationEmail({
-          to: normalizedTarget,
-          code,
-          purpose,
-        });
-      } catch (mailErr) {
-        console.error('Email API delivery failed:', mailErr instanceof Error ? mailErr.message : 'unknown error');
-        return res.status(502).json({
-          sent: false,
-          providerConfigured: true,
-          error: 'Failed to deliver verification email. Please verify your email address or provider API key.',
-        });
-      }
-      return res.json({
-        sent: true,
-        expiresInSeconds: 300,
-        cooldownSeconds: 60,
+    try {
+      await sendVerificationEmail({
+        to: normalizedTarget,
+        code,
+        purpose,
+      });
+    } catch (mailErr) {
+      console.error('Email API delivery failed:', mailErr instanceof Error ? mailErr.message : 'unknown error');
+      return res.status(502).json({
+        sent: false,
         providerConfigured: true,
-        provider: emailStatus.provider,
-        message: 'Verification code sent to your email address. Valid for 5 minutes.',
+        error: 'Failed to deliver verification email. Please verify your email address or provider API key.',
       });
     }
 
-    // Local development fallback when email provider is not yet configured
     return res.json({
       sent: true,
-      expiresInSeconds: 300,
+      expiresInSeconds: 600,
       cooldownSeconds: 60,
-      providerConfigured: false,
-      message: 'Local development mode (no email API key configured). Use the test verification code below.',
-      previewVerificationCode: code,
+      providerConfigured: true,
+      provider: emailStatus.provider,
+      message: 'Verification code sent. Please check your inbox.',
     });
   } catch (error) {
     console.error('Error requesting verification code:', error);
@@ -159,7 +178,49 @@ router.post('/request-code', authRateLimit, async (req, res) => {
   }
 });
 
+const verifyCodeSchema = z.object({
+  email: z.string().trim().email().max(160),
+  code: z.string().trim().regex(/^\d{6}$/),
+  purpose: z.enum(['register', 'verify_email', 'reset_password']).default('register'),
+});
+
+router.post('/verify-code', authRateLimit, async (req, res) => {
+  const parsed = verifyCodeSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ valid: false, error: 'Please enter a valid email and 6-digit numeric code.' });
+  }
+  const normalizedEmail = parsed.data.email.toLowerCase();
+  const attemptKey = `${normalizedEmail}:${parsed.data.purpose}`;
+  if (!checkCodeAttemptLimit(attemptKey)) {
+    return res.status(429).json({
+      valid: false,
+      error: 'Too many incorrect verification attempts. Please request a new code.',
+    });
+  }
+  const codeHash = sha256Hex(`${normalizedEmail}:${parsed.data.purpose}:${parsed.data.code}`);
+  const rows = await db
+    .select({ id: verificationCodes.id })
+    .from(verificationCodes)
+    .where(
+      and(
+        eq(verificationCodes.target, normalizedEmail),
+        eq(verificationCodes.purpose, parsed.data.purpose),
+        eq(verificationCodes.codeHash, codeHash),
+        isNull(verificationCodes.consumedAt),
+        gt(verificationCodes.expiresAt, new Date())
+      )
+    )
+    .limit(1);
+
+  if (rows.length === 0) {
+    recordFailedCodeAttempt(attemptKey);
+    return res.status(400).json({ valid: false, error: 'Invalid or expired verification code.' });
+  }
+  return res.json({ valid: true, message: 'Email verification code confirmed.' });
+});
+
 const registerSchema = z.object({
+  username: z.string().trim().min(2).max(40).optional().default(''),
   email: z.string().trim().email().max(160),
   phone: z.string().trim().max(30).optional().default(''),
   password: z.string().min(8).max(128),
@@ -177,7 +238,7 @@ router.post('/register', authRateLimit, async (req, res) => {
     });
   }
 
-  const { email, phone, password, confirmPassword, verificationCode, country, acceptTerms } =
+  const { username, email, phone, password, confirmPassword, verificationCode, country, acceptTerms } =
     parsed.data;
 
   if (!acceptTerms) {
@@ -200,11 +261,9 @@ router.post('/register', authRateLimit, async (req, res) => {
       return res.status(409).json({ error: 'An account with this email already exists.' });
     }
 
-    let emailVerified = false;
-    const emailStatus = getEmailConfigStatus();
-    if ((emailStatus.configured || process.env.NODE_ENV === 'production') && !verificationCode) {
+    if (!verificationCode) {
       return res.status(400).json({
-        error: 'Please enter the 6-digit email verification code sent to your email.',
+        error: 'Please verify your email address with the 6-digit code before creating an account.',
       });
     }
     if (verificationCode) {
@@ -244,7 +303,6 @@ router.post('/register', authRateLimit, async (req, res) => {
         .set({ consumedAt: new Date() })
         .where(eq(verificationCodes.id, codeRows[0].id));
       failedCodeAttempts.delete(attemptKey);
-      emailVerified = true;
     }
 
     const passwordHash = await hashPassword(password);
@@ -259,14 +317,15 @@ router.post('/register', authRateLimit, async (req, res) => {
         email: normalizedEmail,
         phone: phone || null,
         passwordHash,
-        emailVerified,
+        emailVerified: true,
         country,
         language: 'en',
         theme: 'light',
+        lastLoginAt: new Date(),
       })
       .returning();
 
-    await provisionUserResources(created.id, normalizedEmail.split('@')[0]);
+    await provisionUserResources(created.id, username.trim() || normalizedEmail.split('@')[0]);
 
     const rawToken = `ax_${generateSecureToken(32)}`;
     const tokenHash = sha256Hex(rawToken);
@@ -354,6 +413,16 @@ router.post('/login', authRateLimit, async (req, res) => {
       return res.status(401).json({ error: 'Invalid email or password.' });
     }
 
+    if (user.status !== 'active') {
+      return res.status(403).json({ error: 'This account is currently restricted. Please contact support.' });
+    }
+    if (!user.emailVerified) {
+      return res.status(403).json({
+        error: 'Please verify your email address before signing in.',
+        requiresEmailVerification: true,
+      });
+    }
+
     if (user.twoFactorEnabled && user.twoFactorSecret) {
       if (!totpCode) {
         return res.status(200).json({
@@ -366,6 +435,11 @@ router.post('/login', authRateLimit, async (req, res) => {
         return res.status(401).json({ error: 'Invalid two-factor authentication code.' });
       }
     }
+
+    await db
+      .update(users)
+      .set({ lastLoginAt: new Date(), updatedAt: new Date() })
+      .where(eq(users.id, user.id));
 
     await provisionUserResources(user.id);
 

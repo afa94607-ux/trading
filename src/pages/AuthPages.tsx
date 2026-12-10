@@ -225,11 +225,14 @@ export function RegisterPage() {
   const [params] = useSearchParams();
   const { setSessionToken, signInWithGoogle, notify } = useApp();
 
+  const [username, setUsername] = useState('');
   const [email, setEmail] = useState(params.get('email') || '');
   const [phone, setPhone] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [verificationCode, setVerificationCode] = useState('');
+  const [codeVerified, setCodeVerified] = useState(false);
+  const [verifyingCode, setVerifyingCode] = useState(false);
   const [country, setCountry] = useState('United States');
   const [acceptTerms, setAcceptTerms] = useState(false);
   const [codeMessage, setCodeMessage] = useState('');
@@ -259,21 +262,14 @@ export function RegisterPage() {
       const res = await apiRequest<{
         message: string;
         cooldownSeconds?: number;
-        previewVerificationCode?: string;
       }>('/api/auth/request-code', {
         method: 'POST',
         auth: false,
         body: { target: email, purpose: 'register' },
       });
       setCooldown(res.cooldownSeconds || 60);
-      setCodeMessage(
-        res.previewVerificationCode
-          ? `${res.message} Preview code: ${res.previewVerificationCode}`
-          : res.message
-      );
-      if (res.previewVerificationCode) {
-        setVerificationCode(res.previewVerificationCode);
-      }
+      setCodeVerified(false);
+      setCodeMessage(res.message);
     } catch (err: any) {
       if (err?.data?.retryAfterSeconds) {
         setCooldown(Number(err.data.retryAfterSeconds));
@@ -281,6 +277,29 @@ export function RegisterPage() {
       setError(err?.message || 'Unable to send verification code.');
     } finally {
       setSendingCode(false);
+    }
+  };
+
+  const handleVerifyCode = async () => {
+    if (!email.includes('@') || verificationCode.length !== 6) {
+      setError('Enter your email and the 6-digit verification code first.');
+      return;
+    }
+    setError('');
+    setVerifyingCode(true);
+    try {
+      const res = await apiRequest<{ valid: boolean; message: string }>('/api/auth/verify-code', {
+        method: 'POST',
+        auth: false,
+        body: { email, code: verificationCode, purpose: 'register' },
+      });
+      setCodeVerified(Boolean(res.valid));
+      setCodeMessage(res.message);
+    } catch (err: any) {
+      setCodeVerified(false);
+      setError(err?.message || 'Invalid or expired verification code.');
+    } finally {
+      setVerifyingCode(false);
     }
   };
 
@@ -293,6 +312,7 @@ export function RegisterPage() {
         method: 'POST',
         auth: false,
         body: {
+          username,
           email,
           phone,
           password,
@@ -347,6 +367,20 @@ export function RegisterPage() {
 
       <form onSubmit={handleSubmit} className="space-y-3.5">
         <div>
+          <label className="block text-xs font-medium text-[#8C929B] mb-1">Username</label>
+          <input
+            type="text"
+            required
+            minLength={2}
+            maxLength={40}
+            value={username}
+            onChange={(e) => setUsername(e.target.value)}
+            placeholder="Your trading username"
+            className="w-full px-3.5 py-2.5 rounded-xl bg-[#F5F6F8] dark:bg-[#0B0E11] border border-neutral-200 dark:border-neutral-800 text-sm focus:outline-none focus:border-[#FFD500]"
+          />
+        </div>
+
+        <div>
           <label className="block text-xs font-medium text-[#8C929B] mb-1">Email Address</label>
           <input
             type="email"
@@ -369,10 +403,25 @@ export function RegisterPage() {
               pattern="[0-9]{6}"
               maxLength={6}
               value={verificationCode}
-              onChange={(e) => setVerificationCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+              onChange={(e) => {
+                setCodeVerified(false);
+                setVerificationCode(e.target.value.replace(/\D/g, '').slice(0, 6));
+              }}
               placeholder="6-digit numeric code"
               className="flex-1 px-3.5 py-2.5 rounded-xl bg-[#F5F6F8] dark:bg-[#0B0E11] border border-neutral-200 dark:border-neutral-800 text-sm font-num tracking-widest focus:outline-none focus:border-[#FFD500]"
             />
+            <button
+              type="button"
+              disabled={verifyingCode || verificationCode.length !== 6}
+              onClick={handleVerifyCode}
+              className={`px-3 py-2.5 rounded-xl text-xs font-semibold whitespace-nowrap transition-colors disabled:opacity-50 ${
+                codeVerified
+                  ? 'bg-[#26B784] text-white'
+                  : 'bg-neutral-200 dark:bg-neutral-800 text-[#080808] dark:text-white hover:bg-[#FFD500] hover:text-[#080808]'
+              }`}
+            >
+              {verifyingCode ? '...' : codeVerified ? 'Verified' : 'Verify'}
+            </button>
             <button
               type="button"
               disabled={cooldown > 0 || sendingCode}
