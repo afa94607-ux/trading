@@ -37,7 +37,9 @@ import {
   users,
   withdrawalRecords,
   kycSubmissions,
+  paymentMethodsConfig,
 } from '../../src/db/schema.ts';
+import { addDec } from '../services/decimal.ts';
 import {
   computeTotpCode,
   createRateLimiter,
@@ -946,6 +948,193 @@ router.get(
   async (_req, res) => {
   const rows = await db.select().from(withdrawalRecords).orderBy(desc(withdrawalRecords.createdAt)).limit(200);
   return res.json({ withdrawals: rows });
+});
+
+router.get(
+  '/payment-methods',
+  requireAdminAuth,
+  requireAnyPermission(['finance.deposits.read', 'finance.withdrawals.read', 'finance.reports.read', 'settings.platform.read']),
+  async (_req, res) => {
+  const methods = await db.select().from(paymentMethodsConfig).orderBy(paymentMethodsConfig.id);
+  const sandboxMode = process.env.PAYMENT_SANDBOX_MODE === 'true';
+  const localBankProviderConnected =
+    sandboxMode ||
+    Boolean((process.env.KHQR_PROVIDER_API_KEY || '').trim() && (process.env.KHQR_MERCHANT_ACCOUNT || '').trim());
+  const usdtTrc20ProviderConnected =
+    Boolean((process.env.CUSTODY_PROVIDER_API_KEY || '').trim() && /^T[1-9A-HJ-NP-Za-km-z]{33}$/.test((process.env.USDT_TRC20_DEPOSIT_ADDRESS || '').trim()));
+  return res.json({
+    methods,
+    providers: {
+      sandboxMode,
+      localBankProviderConnected,
+      usdtTrc20ProviderConnected,
+    },
+  });
+});
+
+router.patch(
+  '/payment-methods/:id',
+  requireAdminAuth,
+  requireAnyPermission(['finance.transactions.review', 'settings.platform.write']),
+  async (req: AdminRequest, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id)) return res.status(400).json({ error: 'Invalid payment method ID.' });
+  const schema = z.object({
+    enabled: z.boolean().optional(),
+    minDeposit: z.number().positive().optional(),
+    maxDeposit: z.number().positive().optional(),
+    minWithdrawal: z.number().positive().optional(),
+    maxWithdrawal: z.number().positive().optional(),
+    withdrawalFeePercent: z.number().min(0).max(20).optional(),
+    withdrawalFlatFee: z.number().min(0).max(1000).optional(),
+    confirmationsRequired: z.number().int().min(1).max(100).optional(),
+    instructionsText: z.string().max(500).optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'Invalid payment method configuration.' });
+
+  const [prev] = await db.select().from(paymentMethodsConfig).where(eq(paymentMethodsConfig.id, id)).limit(1);
+  if (!prev) return res.status(404).json({ error: 'Payment method not found.' });
+
+  const d = parsed.data;
+  const [updated] = await db
+    .update(paymentMethodsConfig)
+    .set({
+      enabled: d.enabled ?? prev.enabled,
+      minDeposit: d.minDeposit !== undefined ? d.minDeposit.toFixed(8) : prev.minDeposit,
+      maxDeposit: d.maxDeposit !== undefined ? d.maxDeposit.toFixed(8) : prev.maxDeposit,
+      minWithdrawal: d.minWithdrawal !== undefined ? d.minWithdrawal.toFixed(8) : prev.minWithdrawal,
+      maxWithdrawal: d.maxWithdrawal !== undefined ? d.maxWithdrawal.toFixed(8) : prev.maxWithdrawal,
+      withdrawalFeePercent: d.withdrawalFeePercent !== undefined ? d.withdrawalFeePercent.toFixed(4) : prev.withdrawalFeePercent,
+      withdrawalFlatFee: d.withdrawalFlatFee !== undefined ? d.withdrawalFlatFee.toFixed(8) : prev.withdrawalFlatFee,
+      confirmationsRequired: d.confirmationsRequired ?? prev.confirmationsRequired,
+      instructionsText: d.instructionsText ?? prev.instructionsText,
+      updatedAt: new Date(),
+    })
+    .where(eq(paymentMethodsConfig.id, id))
+    .returning();
+
+  await recordAdminAudit({
+    adminId: req.adminUser!.id,
+    action: 'payment_method.update',
+    resourceType: 'payment_methods_config',
+    resourceId: updated.methodCode,
+    previousValue: prev,
+    newValue: updated,
+    reason: 'Updated payment method configuration',
+  });
+
+  return res.json({ method: updated });
+});
+
+router.patch(
+  '/deposits/:id',
+  requireAdminAuth,
+  requireAnyPermission(['finance.transactions.review']),
+  async (req: AdminRequest, res) => {
+  const id = Number(req.params.id);
+  const status = String(req.body?.status || '');
+  if (!Number.isInteger(id) || !['approved', 'rejected'].includes(status)) {
+    return res.status(400).json({ error: 'Invalid deposit review request.' });
+  }
+  try {
+    const result = await db.transaction(async (tx) => {
+      const [dep] = await tx.select().from(depositRecords).where(eq(depositRecords.id, id)).for('update').limit(1);
+      if (!dep) throw new Error('Deposit record not found.');
+      if (dep.status !== 'pending' && dep.status !== 'processing') {
+        throw new Error(`Deposit already finalized (${dep.status}).`);
+      }
+      const [updated] = await tx.update(depositRecords).set({ status }).where(eq(depositRecords.id, id)).returning();
+      if (status === 'approved') {
+        const [wallet] = await tx
+          .select()
+          .from(practiceWallets)
+          .where(and(eq(practiceWallets.userId, dep.userId), eq(practiceWallets.currency, 'USDT')))
+          .for('update');
+        if (wallet) {
+          const nextBal = addDec(wallet.availableBalance, dep.amount);
+          await tx.update(practiceWallets).set({ availableBalance: nextBal, updatedAt: new Date() }).where(eq(practiceWallets.id, wallet.id));
+          await tx.insert(ledgerEntries).values({
+            userId: dep.userId,
+            currency: 'USDT',
+            entryType: 'deposit_approved',
+            amount: dep.amount,
+            balanceAfter: nextBal,
+            referenceType: 'deposit',
+            referenceId: dep.recordCode,
+            description: `Admin approved deposit (${dep.method})`,
+          });
+        }
+      }
+      return updated;
+    });
+    await recordAdminAudit({
+      adminId: req.adminUser!.id,
+      action: `deposit.${status}`,
+      resourceType: 'deposit_records',
+      resourceId: result.recordCode,
+      newValue: { status },
+      reason: String(req.body?.reason || `Deposit ${status}`),
+    });
+    return res.json({ deposit: result });
+  } catch (error: any) {
+    return res.status(400).json({ error: error?.message || 'Unable to update deposit.' });
+  }
+});
+
+router.patch(
+  '/withdrawals/:id',
+  requireAdminAuth,
+  requireAnyPermission(['finance.transactions.review']),
+  async (req: AdminRequest, res) => {
+  const id = Number(req.params.id);
+  const status = String(req.body?.status || '');
+  if (!Number.isInteger(id) || !['processing', 'completed', 'rejected'].includes(status)) {
+    return res.status(400).json({ error: 'Invalid withdrawal review request.' });
+  }
+  try {
+    const result = await db.transaction(async (tx) => {
+      const [wdr] = await tx.select().from(withdrawalRecords).where(eq(withdrawalRecords.id, id)).for('update').limit(1);
+      if (!wdr) throw new Error('Withdrawal record not found.');
+      if (wdr.status === 'completed' || wdr.status === 'rejected' || wdr.status === 'cancelled') {
+        throw new Error(`Withdrawal already finalized (${wdr.status}).`);
+      }
+      const [updated] = await tx.update(withdrawalRecords).set({ status }).where(eq(withdrawalRecords.id, id)).returning();
+      if (status === 'rejected') {
+        const [wallet] = await tx
+          .select()
+          .from(practiceWallets)
+          .where(and(eq(practiceWallets.userId, wdr.userId), eq(practiceWallets.currency, 'USDT')))
+          .for('update');
+        if (wallet) {
+          const nextBal = addDec(wallet.availableBalance, wdr.amount);
+          await tx.update(practiceWallets).set({ availableBalance: nextBal, updatedAt: new Date() }).where(eq(practiceWallets.id, wallet.id));
+          await tx.insert(ledgerEntries).values({
+            userId: wdr.userId,
+            currency: 'USDT',
+            entryType: 'withdrawal_refunded',
+            amount: wdr.amount,
+            balanceAfter: nextBal,
+            referenceType: 'withdrawal',
+            referenceId: wdr.recordCode,
+            description: `Refunded rejected withdrawal (${wdr.recordCode})`,
+          });
+        }
+      }
+      return updated;
+    });
+    await recordAdminAudit({
+      adminId: req.adminUser!.id,
+      action: `withdrawal.${status}`,
+      resourceType: 'withdrawal_records',
+      resourceId: result.recordCode,
+      newValue: { status },
+      reason: String(req.body?.reason || `Withdrawal ${status}`),
+    });
+    return res.json({ withdrawal: result });
+  } catch (error: any) {
+    return res.status(400).json({ error: error?.message || 'Unable to update withdrawal.' });
+  }
 });
 
 router.get(

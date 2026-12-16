@@ -267,9 +267,13 @@ export const depositRecords = pgTable(
     userId: integer('user_id')
       .references(() => users.id, { onDelete: 'cascade' })
       .notNull(),
-    method: text('method').notNull(), // 'crypto' | 'wire' | 'provider' | 'practice_grant'
+    method: text('method').notNull(), // 'local_bank' | 'usdt_trc20' | 'practice_grant'
     currency: text('currency').notNull(),
     network: text('network').default('PRACTICE').notNull(),
+    country: text('country').default('').notNull(),
+    bankCode: text('bank_code').default('').notNull(),
+    proofRef: text('proof_ref').default('').notNull(),
+    idempotencyKey: text('idempotency_key'),
     amount: numeric('amount', { precision: 20, scale: 8 }).notNull(),
     referenceNote: text('reference_note').default('').notNull(),
     status: text('status').default('completed_practice').notNull(),
@@ -288,9 +292,13 @@ export const withdrawalRecords = pgTable(
     userId: integer('user_id')
       .references(() => users.id, { onDelete: 'cascade' })
       .notNull(),
-    method: text('method').notNull(), // 'crypto' | 'bank'
+    method: text('method').notNull(), // 'crypto' | 'bank' | 'local_bank' | 'usdt_trc20'
     currency: text('currency').notNull(),
     network: text('network').notNull(),
+    country: text('country').default('').notNull(),
+    bankCode: text('bank_code').default('').notNull(),
+    accountName: text('account_name').default('').notNull(),
+    idempotencyKey: text('idempotency_key'),
     destinationAddress: text('destination_address').notNull(),
     amount: numeric('amount', { precision: 20, scale: 8 }).notNull(),
     feeAmount: numeric('fee_amount', { precision: 20, scale: 8 }).notNull(),
@@ -679,6 +687,27 @@ export const withdrawalWhitelistAddresses = pgTable('withdrawal_whitelist_addres
   label: text('label').default('').notNull(),
   address: text('address').notNull(),
   createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+// 35. Payment Methods & Country/Bank Configuration
+export const paymentMethodsConfig = pgTable('payment_methods_config', {
+  id: serial('id').primaryKey(),
+  methodCode: text('method_code').notNull().unique(), // 'local_bank' | 'usdt_trc20'
+  displayName: text('display_name').notNull(),
+  countryCode: text('country_code').default('KH').notNull(),
+  enabled: boolean('enabled').default(false).notNull(),
+  providerName: text('provider_name').default('none').notNull(),
+  minDeposit: numeric('min_deposit', { precision: 20, scale: 8 }).default('10.00000000').notNull(),
+  maxDeposit: numeric('max_deposit', { precision: 20, scale: 8 }).default('50000.00000000').notNull(),
+  minWithdrawal: numeric('min_withdrawal', { precision: 20, scale: 8 }).default('10.00000000').notNull(),
+  maxWithdrawal: numeric('max_withdrawal', { precision: 20, scale: 8 }).default('50000.00000000').notNull(),
+  withdrawalFeePercent: numeric('withdrawal_fee_percent', { precision: 8, scale: 4 }).default('0.5000').notNull(),
+  withdrawalFlatFee: numeric('withdrawal_flat_fee', { precision: 20, scale: 8 }).default('1.00000000').notNull(),
+  confirmationsRequired: integer('confirmations_required').default(1).notNull(),
+  supportedCountriesJson: text('supported_countries_json').default('["KH","TH","VN","SG","MY","US"]').notNull(),
+  supportedBanksJson: text('supported_banks_json').default('[]').notNull(),
+  instructionsText: text('instructions_text').default('').notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });
 
 // Drizzle Relations

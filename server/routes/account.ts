@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import crypto from 'crypto';
 import { z } from 'zod';
 import { and, desc, eq, isNull } from 'drizzle-orm';
 import { db } from '../../src/db/index.ts';
@@ -13,6 +14,7 @@ import {
   sessions,
   kycSubmissions,
   withdrawalWhitelistAddresses,
+  paymentMethodsConfig,
 } from '../../src/db/schema.ts';
 import { requireAuth, getClientIp, type AuthRequest } from '../middleware/auth.ts';
 import { getUserAccountSummary } from '../services/tradingEngine.ts';
@@ -241,54 +243,357 @@ router.get('/transactions', requireAuth, async (req: AuthRequest, res) => {
   }
 });
 
-// Deposit interface endpoint: real funds disabled; records transparent paper-trading simulation log only
-router.post('/deposits', requireAuth, async (req: AuthRequest, res) => {
-  return res.status(403).json({
-    error:
-      'Real-money deposits are disabled in paper-trading mode. No custody or payment provider is connected yet. Use Practice Credit Management to add virtual paper-trading credits.',
-    mode: 'paper_only',
-  });
+// Payment method configuration & provider readiness (never fabricates addresses or banks)
+const CAMBODIA_BANKS = [
+  { code: 'KHQR_BAKONG', name: 'KHQR / Bakong (NBC)', country: 'KH' },
+  { code: 'ABA', name: 'ABA Bank', country: 'KH' },
+  { code: 'ACLEDA', name: 'ACLEDA Bank', country: 'KH' },
+  { code: 'CANADIA', name: 'Canadia Bank', country: 'KH' },
+  { code: 'WING', name: 'Wing Bank', country: 'KH' },
+  { code: 'SATHAPANA', name: 'Sathapana Bank', country: 'KH' },
+  { code: 'PRINCE', name: 'Prince Bank', country: 'KH' },
+];
+
+function getPaymentProviderReadiness() {
+  const sandboxMode = process.env.PAYMENT_SANDBOX_MODE === 'true';
+  const localBankProviderConnected =
+    sandboxMode ||
+    Boolean((process.env.KHQR_PROVIDER_API_KEY || '').trim() && (process.env.KHQR_MERCHANT_ACCOUNT || '').trim());
+  const usdtTrc20Address = (process.env.USDT_TRC20_DEPOSIT_ADDRESS || '').trim();
+  const usdtTrc20ProviderConnected =
+    Boolean((process.env.CUSTODY_PROVIDER_API_KEY || '').trim() && /^T[1-9A-HJ-NP-Za-km-z]{33}$/.test(usdtTrc20Address));
+
+  return {
+    sandboxMode,
+    localBankProviderConnected,
+    localBankProviderName: sandboxMode
+      ? 'khqr_bakong_sandbox'
+      : (process.env.KHQR_PROVIDER_NAME || '').trim() || 'none',
+    usdtTrc20ProviderConnected,
+    usdtTrc20Address: usdtTrc20ProviderConnected ? usdtTrc20Address : null,
+    practiceModeOnly: !localBankProviderConnected && !usdtTrc20ProviderConnected,
+  };
+}
+
+router.get('/payment-methods', requireAuth, async (_req: AuthRequest, res) => {
+  try {
+    const readiness = getPaymentProviderReadiness();
+    const methods = await db.select().from(paymentMethodsConfig).orderBy(paymentMethodsConfig.id);
+    return res.json({
+      ...readiness,
+      cambodiaBanks: CAMBODIA_BANKS.map((b) => ({
+        ...b,
+        supportedByProvider: readiness.localBankProviderConnected,
+      })),
+      methods,
+    });
+  } catch (error) {
+    console.error('Payment methods load error:', error);
+    return res.status(500).json({ error: 'Unable to load payment method configuration.' });
+  }
 });
 
-// Withdrawal interface endpoint: real withdrawals strictly disabled
+const depositCreateSchema = z.object({
+  method: z.enum(['local_bank', 'usdt_trc20']),
+  country: z.string().trim().min(2).max(64).default('KH'),
+  bankCode: z.string().trim().max(40).optional().default(''),
+  amount: z.number().positive(),
+  txReference: z.string().trim().min(4).max(160),
+  proofRef: z.string().trim().max(240).optional().default(''),
+  idempotencyKey: z.string().trim().min(8).max(96).optional(),
+});
+
+// Deposit interface endpoint: strictly rejects real-money deposits when no provider is connected
+router.post('/deposits', requireAuth, async (req: AuthRequest, res) => {
+  const readiness = getPaymentProviderReadiness();
+  const parsed = depositCreateSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Please enter a valid deposit amount and transaction reference.' });
+  }
+
+  const { method, country, bankCode, amount, txReference, proofRef, idempotencyKey } = parsed.data;
+  if (method === 'local_bank' && !readiness.localBankProviderConnected) {
+    return res.status(403).json({
+      error:
+        'Real-money Local Bank / KHQR deposits are disabled in paper-trading mode. Connect a licensed payment provider first or use Practice Credit Top-Up.',
+      mode: 'paper_only',
+    });
+  }
+  if (method === 'usdt_trc20' && !readiness.usdtTrc20ProviderConnected) {
+    return res.status(403).json({
+      error:
+        'Real-money USDT TRC20 deposits are disabled in paper-trading mode. No custody wallet is configured yet. Use Practice Credit Top-Up.',
+      mode: 'paper_only',
+    });
+  }
+
+  try {
+    const [cfg] = await db
+      .select()
+      .from(paymentMethodsConfig)
+      .where(eq(paymentMethodsConfig.methodCode, method))
+      .limit(1);
+
+    if (cfg && !cfg.enabled) {
+      return res.status(403).json({ error: 'This payment method is currently disabled by the administrator.' });
+    }
+    const minDep = cfg ? Number(cfg.minDeposit) : 10;
+    const maxDep = cfg ? Number(cfg.maxDeposit) : 50000;
+    if (amount < minDep || amount > maxDep) {
+      return res.status(400).json({ error: `Deposit amount must be between ${minDep} and ${maxDep} USDT.` });
+    }
+
+    const dup = await db
+      .select({ id: depositRecords.id })
+      .from(depositRecords)
+      .where(eq(depositRecords.referenceNote, txReference))
+      .limit(1);
+    if (dup.length > 0) {
+      return res.status(409).json({ error: 'Duplicate transaction reference detected.' });
+    }
+
+    const [created] = await db
+      .insert(depositRecords)
+      .values({
+        recordCode: generateRecordCode('DEP'),
+        userId: req.authUser!.id,
+        method,
+        currency: 'USDT',
+        network: method === 'usdt_trc20' ? 'TRC20' : `BANK-${country.toUpperCase()}`,
+        country,
+        bankCode,
+        proofRef,
+        idempotencyKey: idempotencyKey || null,
+        amount: amount.toFixed(8),
+        referenceNote: txReference,
+        status: 'pending',
+        mode: readiness.sandboxMode ? 'sandbox' : 'live_pending_verification',
+      })
+      .returning();
+
+    await logAudit({
+      userId: req.authUser!.id,
+      action: 'deposit.submitted',
+      resourceType: 'deposit',
+      resourceId: created.recordCode,
+      details: { method, country, bankCode, amount },
+    });
+
+    return res.status(201).json({ deposit: created });
+  } catch (error) {
+    console.error('Deposit submit error:', error);
+    return res.status(500).json({ error: 'Unable to submit deposit request.' });
+  }
+});
+
+// Withdrawal interface endpoint: real withdrawals strictly disabled unless custody/provider is configured
 const withdrawalPreviewSchema = z.object({
-  method: z.enum(['crypto', 'bank']),
-  currency: z.string().min(2).max(12),
-  network: z.string().min(2).max(32),
+  method: z.enum(['crypto', 'bank', 'local_bank', 'usdt_trc20']),
+  currency: z.string().min(2).max(12).default('USDT'),
+  network: z.string().min(2).max(32).default('TRC20'),
+  country: z.string().trim().max(64).optional().default('KH'),
+  bankCode: z.string().trim().max(40).optional().default(''),
+  accountName: z.string().trim().max(120).optional().default(''),
   amount: z.number().positive(),
   destinationAddress: z.string().min(6).max(160),
+  totpCode: z.string().trim().optional(),
+  idempotencyKey: z.string().trim().min(8).max(96).optional(),
 });
 
 router.post('/withdrawals', requireAuth, async (req: AuthRequest, res) => {
   const parsed = withdrawalPreviewSchema.safeParse(req.body);
   if (!parsed.success) {
-    return res.status(400).json({ error: 'Please enter a valid amount and destination address.' });
+    return res.status(400).json({ error: 'Please enter a valid amount and destination account/address.' });
   }
-  const { method, currency, network, amount, destinationAddress } = parsed.data;
-  const amountStr = amount.toFixed(8);
-  const feeStr = mulDec(amountStr, '0.005'); // 0.5% transparent fee display
-  const netStr = subDec(amountStr, feeStr);
+  const { method, currency, network, country, bankCode, accountName, amount, destinationAddress, totpCode, idempotencyKey } = parsed.data;
+  const isCrypto = method === 'crypto' || method === 'usdt_trc20';
+  if (isCrypto && network.toUpperCase() === 'TRC20' && !/^T[1-9A-HJ-NP-Za-km-z]{33}$/.test(destinationAddress.trim())) {
+    return res.status(400).json({ error: 'Invalid USDT TRC20 address format (must start with T and be 34 characters).' });
+  }
 
-  // Record a clearly marked cancelled/disabled audit record or simply reject cleanly
-  await db.insert(withdrawalRecords).values({
-    recordCode: generateRecordCode('WDR'),
-    userId: req.authUser!.id,
-    method,
-    currency,
-    network,
-    destinationAddress: destinationAddress.slice(0, 120),
-    amount: amountStr,
-    feeAmount: feeStr,
-    netAmount: netStr,
-    status: 'cancelled',
-    mode: 'paper_disabled',
-  });
+  const readiness = getPaymentProviderReadiness();
+  if ((isCrypto && !readiness.usdtTrc20ProviderConnected) || (!isCrypto && !readiness.localBankProviderConnected)) {
+    const amountStr = amount.toFixed(8);
+    const feeStr = mulDec(amountStr, '0.005');
+    const netStr = subDec(amountStr, feeStr);
+    await db.insert(withdrawalRecords).values({
+      recordCode: generateRecordCode('WDR'),
+      userId: req.authUser!.id,
+      method,
+      currency,
+      network,
+      country,
+      bankCode,
+      accountName,
+      destinationAddress: destinationAddress.slice(0, 120),
+      amount: amountStr,
+      feeAmount: feeStr,
+      netAmount: netStr,
+      status: 'cancelled',
+      mode: 'paper_disabled',
+    });
 
-  return res.status(403).json({
-    error:
-      'Real withdrawals are disabled in paper-trading mode. Practice balances are virtual simulation credits and cannot be withdrawn as real cryptocurrency or fiat.',
-    mode: 'paper_only',
-  });
+    return res.status(403).json({
+      error:
+        'Real withdrawals are disabled in paper-trading mode. Practice balances are virtual simulation credits and cannot be withdrawn as real cryptocurrency or fiat.',
+      mode: 'paper_only',
+    });
+  }
+
+  try {
+    const [user] = await db.select().from(users).where(eq(users.id, req.authUser!.id)).limit(1);
+    if (user?.twoFactorEnabled && user.twoFactorSecret) {
+      if (!totpCode || !verifyTotpCode(user.twoFactorSecret, totpCode)) {
+        return res.status(403).json({ error: 'Valid 6-digit 2FA code is required to submit a withdrawal.' });
+      }
+    }
+
+    const methodCode = isCrypto ? 'usdt_trc20' : 'local_bank';
+    const [cfg] = await db
+      .select()
+      .from(paymentMethodsConfig)
+      .where(eq(paymentMethodsConfig.methodCode, methodCode))
+      .limit(1);
+
+    if (cfg && !cfg.enabled) {
+      return res.status(403).json({ error: 'Withdrawals for this payment method are currently disabled.' });
+    }
+    const minW = cfg ? Number(cfg.minWithdrawal) : 10;
+    const maxW = cfg ? Number(cfg.maxWithdrawal) : 50000;
+    if (amount < minW || amount > maxW) {
+      return res.status(400).json({ error: `Withdrawal amount must be between ${minW} and ${maxW} USDT.` });
+    }
+
+    const amountStr = amount.toFixed(8);
+    const pctFee = cfg ? mulDec(amountStr, (Number(cfg.withdrawalFeePercent) / 100).toFixed(6)) : mulDec(amountStr, '0.005');
+    const flatFee = cfg ? Number(cfg.withdrawalFlatFee).toFixed(8) : '0.00000000';
+    const feeStr = addDec(pctFee, flatFee);
+    const netStr = subDec(amountStr, feeStr);
+    if (Number(netStr) <= 0) {
+      return res.status(400).json({ error: 'Withdrawal amount must exceed the network/provider fee.' });
+    }
+
+    const created = await db.transaction(async (tx) => {
+      if (idempotencyKey) {
+        const existing = await tx
+          .select()
+          .from(withdrawalRecords)
+          .where(and(eq(withdrawalRecords.userId, req.authUser!.id), eq(withdrawalRecords.idempotencyKey, idempotencyKey)))
+          .limit(1);
+        if (existing.length > 0) return existing[0];
+      }
+
+      const [wallet] = await tx
+        .select()
+        .from(practiceWallets)
+        .where(and(eq(practiceWallets.userId, req.authUser!.id), eq(practiceWallets.currency, 'USDT')))
+        .for('update');
+      if (!wallet || Number(wallet.availableBalance) < Number(amountStr)) {
+        throw new Error('Insufficient available balance for withdrawal.');
+      }
+
+      const nextAvail = subDec(wallet.availableBalance, amountStr);
+      await tx
+        .update(practiceWallets)
+        .set({ availableBalance: nextAvail, updatedAt: new Date() })
+        .where(eq(practiceWallets.id, wallet.id));
+
+      const recCode = generateRecordCode('WDR');
+      const [row] = await tx
+        .insert(withdrawalRecords)
+        .values({
+          recordCode: recCode,
+          userId: req.authUser!.id,
+          method: methodCode,
+          currency,
+          network,
+          country,
+          bankCode,
+          accountName,
+          idempotencyKey: idempotencyKey || null,
+          destinationAddress: destinationAddress.slice(0, 120),
+          amount: amountStr,
+          feeAmount: feeStr,
+          netAmount: netStr,
+          status: 'pending',
+          mode: readiness.sandboxMode ? 'sandbox' : 'live',
+        })
+        .returning();
+
+      await tx.insert(ledgerEntries).values({
+        userId: req.authUser!.id,
+        currency: 'USDT',
+        entryType: 'withdrawal_pending',
+        amount: `-${amountStr}`,
+        balanceAfter: nextAvail,
+        referenceType: 'withdrawal',
+        referenceId: recCode,
+        description: `Withdrawal request (${methodCode} ${network})`,
+      });
+
+      return row;
+    });
+
+    return res.status(201).json({ withdrawal: created });
+  } catch (error: any) {
+    return res.status(400).json({ error: error?.message || 'Unable to submit withdrawal request.' });
+  }
+});
+
+// HMAC-verified payment provider webhook (idempotent)
+router.post('/webhooks/payment', async (req, res) => {
+  const secret = (process.env.PAYMENT_WEBHOOK_SECRET || '').trim();
+  if (!secret) {
+    return res.status(503).json({ error: 'Payment webhook secret is not configured.' });
+  }
+  const signature = String(req.headers['x-aurex-signature'] || '');
+  const expected = crypto.createHmac('sha256', secret).update(JSON.stringify(req.body || {})).digest('hex');
+  if (!signature || signature.length !== expected.length || !crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expected))) {
+    return res.status(401).json({ error: 'Invalid webhook signature.' });
+  }
+  const recordCode = String(req.body?.recordCode || '');
+  const status = String(req.body?.status || '');
+  if (!recordCode || !['approved', 'rejected', 'processing'].includes(status)) {
+    return res.status(400).json({ error: 'Invalid webhook payload.' });
+  }
+  try {
+    await db.transaction(async (tx) => {
+      const [dep] = await tx
+        .select()
+        .from(depositRecords)
+        .where(eq(depositRecords.recordCode, recordCode))
+        .for('update')
+        .limit(1);
+      if (!dep || dep.status === 'approved' || dep.status === 'rejected') return;
+
+      await tx.update(depositRecords).set({ status }).where(eq(depositRecords.id, dep.id));
+      if (status === 'approved') {
+        const [wallet] = await tx
+          .select()
+          .from(practiceWallets)
+          .where(and(eq(practiceWallets.userId, dep.userId), eq(practiceWallets.currency, 'USDT')))
+          .for('update');
+        if (wallet) {
+          const nextBal = addDec(wallet.availableBalance, dep.amount);
+          await tx.update(practiceWallets).set({ availableBalance: nextBal, updatedAt: new Date() }).where(eq(practiceWallets.id, wallet.id));
+          await tx.insert(ledgerEntries).values({
+            userId: dep.userId,
+            currency: 'USDT',
+            entryType: 'deposit_approved',
+            amount: dep.amount,
+            balanceAfter: nextBal,
+            referenceType: 'deposit',
+            referenceId: dep.recordCode,
+            description: `Verified deposit (${dep.method})`,
+          });
+        }
+      }
+    });
+    return res.json({ ok: true });
+  } catch (error) {
+    console.error('Webhook error:', error);
+    return res.status(500).json({ error: 'Webhook processing failed.' });
+  }
 });
 
 router.get('/security', requireAuth, async (req: AuthRequest, res) => {

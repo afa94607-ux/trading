@@ -203,6 +203,42 @@ export async function ensurePlatformReferenceData(): Promise<void> {
         created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
       )
     `);
+    await db.execute(sql`
+      CREATE TABLE IF NOT EXISTS payment_methods_config (
+        id SERIAL PRIMARY KEY,
+        method_code TEXT NOT NULL UNIQUE,
+        display_name TEXT NOT NULL,
+        country_code TEXT NOT NULL DEFAULT 'KH',
+        enabled BOOLEAN NOT NULL DEFAULT FALSE,
+        provider_name TEXT NOT NULL DEFAULT 'none',
+        min_deposit NUMERIC(20, 8) NOT NULL DEFAULT 10.00000000,
+        max_deposit NUMERIC(20, 8) NOT NULL DEFAULT 50000.00000000,
+        min_withdrawal NUMERIC(20, 8) NOT NULL DEFAULT 10.00000000,
+        max_withdrawal NUMERIC(20, 8) NOT NULL DEFAULT 50000.00000000,
+        withdrawal_fee_percent NUMERIC(8, 4) NOT NULL DEFAULT 0.5000,
+        withdrawal_flat_fee NUMERIC(20, 8) NOT NULL DEFAULT 1.00000000,
+        confirmations_required INTEGER NOT NULL DEFAULT 1,
+        supported_countries_json TEXT NOT NULL DEFAULT '["KH","TH","VN","SG","MY","US"]',
+        supported_banks_json TEXT NOT NULL DEFAULT '[]',
+        instructions_text TEXT NOT NULL DEFAULT '',
+        updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+      )
+    `);
+    await db.execute(sql`ALTER TABLE deposit_records ADD COLUMN IF NOT EXISTS country TEXT NOT NULL DEFAULT ''`);
+    await db.execute(sql`ALTER TABLE deposit_records ADD COLUMN IF NOT EXISTS bank_code TEXT NOT NULL DEFAULT ''`);
+    await db.execute(sql`ALTER TABLE deposit_records ADD COLUMN IF NOT EXISTS proof_ref TEXT NOT NULL DEFAULT ''`);
+    await db.execute(sql`ALTER TABLE deposit_records ADD COLUMN IF NOT EXISTS idempotency_key TEXT`);
+    await db.execute(sql`ALTER TABLE withdrawal_records ADD COLUMN IF NOT EXISTS country TEXT NOT NULL DEFAULT ''`);
+    await db.execute(sql`ALTER TABLE withdrawal_records ADD COLUMN IF NOT EXISTS bank_code TEXT NOT NULL DEFAULT ''`);
+    await db.execute(sql`ALTER TABLE withdrawal_records ADD COLUMN IF NOT EXISTS account_name TEXT NOT NULL DEFAULT ''`);
+    await db.execute(sql`ALTER TABLE withdrawal_records ADD COLUMN IF NOT EXISTS idempotency_key TEXT`);
+    await db.execute(sql`
+      INSERT INTO payment_methods_config (method_code, display_name, country_code, enabled, provider_name, min_deposit, max_deposit, min_withdrawal, max_withdrawal, withdrawal_fee_percent, withdrawal_flat_fee, confirmations_required, supported_countries_json, supported_banks_json, instructions_text)
+      VALUES
+        ('local_bank', 'Local Bank Transfer (KHQR / Bakong)', 'KH', FALSE, 'khqr_bakong_unconfigured', 10, 50000, 10, 50000, 0.5000, 0, 1, '["KH","TH","VN","SG","MY","US"]', '[]', 'Cambodia KHQR/Bakong & local bank transfers require an authorized licensed payment provider connection.'),
+        ('usdt_trc20', 'USDT Cryptocurrency (TRC20)', 'GLOBAL', FALSE, 'custody_trc20_unconfigured', 10, 100000, 10, 100000, 0.0000, 1.00000000, 19, '["GLOBAL"]', '[]', 'Send only USDT on the TRON (TRC20) network once a verified custody receiving address is configured.')
+      ON CONFLICT (method_code) DO NOTHING
+    `);
   } catch (err) {
     console.error('Auth/KYC schema ensure warning:', err instanceof Error ? err.message : err);
   }
