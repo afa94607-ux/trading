@@ -109,6 +109,9 @@ router.post('/request-code', authRateLimit, async (req, res) => {
     if (!isPhone && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedTarget)) {
       return res.status(400).json({ error: 'Please enter a valid email address.' });
     }
+    if (purpose === 'register' && (isPhone || !normalizedTarget.endsWith('@gmail.com'))) {
+      return res.status(400).json({ error: 'Registration is restricted to Gmail addresses (@gmail.com).' });
+    }
 
     // Enforce 60-second resend cooldown per target+purpose
     const cooldownCutoff = new Date(Date.now() - 60 * 1000);
@@ -313,8 +316,8 @@ router.post('/register', authRateLimit, async (req, res) => {
       error: 'SMS verification provider is not configured yet. Please register with Email or Google Sign-In.',
     });
   }
-  if (!email) {
-    return res.status(400).json({ error: 'A valid email address is required.' });
+  if (!email || !email.toLowerCase().endsWith('@gmail.com')) {
+    return res.status(400).json({ error: 'Registration requires a valid Gmail address (@gmail.com).' });
   }
 
   const normalizedEmail = email.toLowerCase();

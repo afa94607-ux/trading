@@ -265,8 +265,6 @@ export function RegisterPage() {
   const [params] = useSearchParams();
   const { setSessionToken, signInWithGoogle, notify } = useApp();
 
-  const [regMethod, setRegMethod] = useState<'email' | 'phone'>('email');
-  const [smsConfigured, setSmsConfigured] = useState<boolean>(false);
   const [step, setStep] = useState<1 | 2>(1);
   const [username, setUsername] = useState('');
   const [email, setEmail] = useState(params.get('email') || '');
@@ -288,12 +286,6 @@ export function RegisterPage() {
   const [error, setError] = useState('');
 
   React.useEffect(() => {
-    apiRequest<{ smsConfigured?: boolean }>('/api/auth/providers', { auth: false })
-      .then((res) => setSmsConfigured(Boolean(res.smsConfigured)))
-      .catch(() => {});
-  }, []);
-
-  React.useEffect(() => {
     if (cooldown <= 0) return;
     const timer = setTimeout(() => setCooldown((c) => Math.max(0, c - 1)), 1000);
     return () => clearTimeout(timer);
@@ -309,14 +301,11 @@ export function RegisterPage() {
   };
   const passwordValid = pwRules.length && pwRules.upper && pwRules.lower && pwRules.number && pwRules.match;
 
+  const isGmailAddress = (val: string) => /^[^\s@]+@gmail\.com$/i.test(val.trim());
+
   const handleRequestCode = async () => {
-    const target = regMethod === 'phone' ? `${selectedCountry.dial}${phone.replace(/\D/g, '')}` : email;
-    if (regMethod === 'email' && !email.includes('@')) {
-      setError('Enter a valid email address before requesting a code.');
-      return;
-    }
-    if (regMethod === 'phone' && phone.replace(/\D/g, '').length < 6) {
-      setError('Enter a valid phone number before requesting a code.');
+    if (!isGmailAddress(email)) {
+      setError('Please enter a valid Gmail address (@gmail.com) to receive your verification code.');
       return;
     }
     if (cooldown > 0 || sendingCode) return;
@@ -330,7 +319,7 @@ export function RegisterPage() {
       }>('/api/auth/request-code', {
         method: 'POST',
         auth: false,
-        body: { target, purpose: 'register' },
+        body: { target: email.trim(), purpose: 'register' },
       });
       setCooldown(res.cooldownSeconds || 60);
       setCodeVerified(false);
@@ -346,8 +335,8 @@ export function RegisterPage() {
   };
 
   const handleVerifyCode = async () => {
-    if (!email.includes('@') || verificationCode.length !== 6) {
-      setError('Enter your email and the 6-digit verification code first.');
+    if (!isGmailAddress(email) || verificationCode.length !== 6) {
+      setError('Enter your Gmail address (@gmail.com) and the 6-digit verification code first.');
       return;
     }
     setError('');
@@ -372,6 +361,10 @@ export function RegisterPage() {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
+    if (!isGmailAddress(email)) {
+      setError('Registration requires a valid Gmail address (@gmail.com).');
+      return;
+    }
     if (!passwordValid) {
       setError('Please meet all password strength requirements and confirm your password.');
       return;
@@ -386,9 +379,9 @@ export function RegisterPage() {
         method: 'POST',
         auth: false,
         body: {
-          method: regMethod,
+          method: 'email',
           username,
-          email,
+          email: email.trim(),
           phone: phone ? `${selectedCountry.dial} ${phone}`.trim() : '',
           password,
           confirmPassword,
@@ -425,46 +418,6 @@ export function RegisterPage() {
           3. Dashboard
         </div>
       </div>
-
-      {/* Email / Phone Switcher */}
-      <div className="grid grid-cols-2 gap-2 p-1 rounded-xl bg-[#F5F6F8] dark:bg-[#0B0E11] border border-neutral-200 dark:border-neutral-800 mb-4">
-        <button
-          type="button"
-          onClick={() => {
-            setRegMethod('email');
-            setError('');
-          }}
-          className={`py-2 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition-colors ${
-            regMethod === 'email'
-              ? 'bg-[#FFD500] text-[#080808]'
-              : 'text-[#8C929B] hover:text-[#080808] dark:hover:text-white'
-          }`}
-        >
-          <Mail className="w-3.5 h-3.5" />
-          Email
-        </button>
-        <button
-          type="button"
-          onClick={() => {
-            setRegMethod('phone');
-            setError('');
-          }}
-          className={`py-2 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition-colors ${
-            regMethod === 'phone'
-              ? 'bg-[#FFD500] text-[#080808]'
-              : 'text-[#8C929B] hover:text-[#080808] dark:hover:text-white'
-          }`}
-        >
-          <Phone className="w-3.5 h-3.5" />
-          Phone
-        </button>
-      </div>
-
-      {regMethod === 'phone' && !smsConfigured && (
-        <div className="mb-4 rounded-xl bg-amber-500/10 border border-amber-500/30 px-3.5 py-2.5 text-xs text-amber-700 dark:text-amber-300">
-          SMS verification provider is not configured in the backend yet. Please switch to <strong>Email</strong> registration or use <strong>Google Sign-In</strong> below.
-        </div>
-      )}
 
       <button
         type="button"
@@ -525,20 +478,20 @@ export function RegisterPage() {
         </div>
 
         <div>
-          <label className="block text-xs font-medium text-[#8C929B] mb-1">Email Address</label>
+          <label className="block text-xs font-medium text-[#8C929B] mb-1">Gmail Address (@gmail.com)</label>
           <input
             type="email"
             required
             value={email}
             onChange={(e) => setEmail(e.target.value)}
-            placeholder="trader@example.com"
+            placeholder="name@gmail.com"
             className="w-full px-3.5 py-2.5 rounded-xl bg-[#F5F6F8] dark:bg-[#0B0E11] border border-neutral-200 dark:border-neutral-800 text-sm focus:outline-none focus:border-[#FFD500]"
           />
         </div>
 
         <div>
           <label className="block text-xs font-medium text-[#8C929B] mb-1">
-            Phone Number ({regMethod === 'phone' ? `Required — ${selectedCountry.dial}` : `Optional — ${selectedCountry.dial}`})
+            Phone Number (Optional — {selectedCountry.dial})
           </label>
           <div className="flex gap-2">
             <span className="px-3 py-2.5 rounded-xl bg-[#F5F6F8] dark:bg-[#0B0E11] border border-neutral-200 dark:border-neutral-800 text-xs font-num font-semibold flex items-center">
@@ -546,7 +499,6 @@ export function RegisterPage() {
             </span>
             <input
               type="tel"
-              required={regMethod === 'phone'}
               value={phone}
               onChange={(e) => setPhone(e.target.value)}
               placeholder="Phone number"
