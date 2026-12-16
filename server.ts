@@ -135,6 +135,32 @@ async function startServer() {
     }
   });
 
+  // Permanent public QR image serving (stored in PostgreSQL payment_qr_images)
+  app.get('/api/public/qr-images/:id', async (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      return res.status(400).end();
+    }
+    try {
+      const { createPool } = await import('./src/db/index.ts');
+      const result = await createPool().query(
+        'SELECT mime_type, data_base64 FROM payment_qr_images WHERE id = $1 LIMIT 1',
+        [id]
+      );
+      if (result.rows.length === 0) {
+        return res.status(404).end();
+      }
+      const row = result.rows[0];
+      const buf = Buffer.from(row.data_base64, 'base64');
+      res.setHeader('Content-Type', row.mime_type);
+      res.setHeader('Content-Length', String(buf.length));
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      return res.send(buf);
+    } catch {
+      return res.status(500).end();
+    }
+  });
+
   // Mount API routes
   app.use('/api/auth', authRoutes);
   app.use('/api/markets', marketRoutes);

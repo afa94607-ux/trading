@@ -293,7 +293,12 @@ router.get('/payment-methods', requireAuth, async (req: AuthRequest, res) => {
       db.select().from(usdtTrc20Configs).where(eq(usdtTrc20Configs.status, 'active')).orderBy(usdtTrc20Configs.id).limit(1),
     ]);
 
-    const activeKhqr = khqrRows[0] && khqrRows[0].qrImageData ? khqrRows[0] : null;
+    const rawKhqr = khqrRows[0] && khqrRows[0].qrImageData ? khqrRows[0] : null;
+    const activeKhqr =
+      rawKhqr &&
+      (!rawKhqr.countryCode || rawKhqr.countryCode === countryFilter || rawKhqr.countryCode === 'GLOBAL')
+        ? rawKhqr
+        : null;
     const activeUsdtConfig =
       usdtRows[0] && /^T[1-9A-HJ-NP-Za-km-z]{33}$/.test(usdtRows[0].receivingAddress) ? usdtRows[0] : null;
 

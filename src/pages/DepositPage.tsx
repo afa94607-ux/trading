@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { ArrowLeft, ShieldAlert, ClipboardList, Lock, PlusCircle, Copy, Building2, AlertTriangle, QrCode } from 'lucide-react';
+import { ArrowLeft, ShieldAlert, ClipboardList, Lock, PlusCircle, Copy, Building2, AlertTriangle, QrCode, Maximize2, X } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
 import { apiRequest } from '../services/api.ts';
 import { useApp } from '../hooks/useAppContext.tsx';
@@ -26,6 +26,7 @@ export function DepositPage() {
   const [practiceAmount, setPracticeAmount] = useState('10000');
   const [records, setRecords] = useState<any[]>([]);
   const [pmInfo, setPmInfo] = useState<any>(null);
+  const [khqrZoomOpen, setKhqrZoomOpen] = useState(false);
   const [loading, setLoading] = useState(false);
 
   const loadData = (targetCountry = country) => {
@@ -258,24 +259,52 @@ export function DepositPage() {
         {tab === 'khqr' && (
           <div className="space-y-4">
             {activeKhqr ? (
-              <div className="rounded-2xl bg-[#F5F6F8] dark:bg-[#0B0E11] p-4 space-y-3 text-xs text-center">
-                <div className="flex items-center justify-between text-left">
-                  <span className="font-bold flex items-center gap-1.5 text-sm">
-                    <QrCode className="w-4 h-4 text-[#FFD500]" />
-                    KHQR — {activeKhqr.merchantName}
-                  </span>
-                  <span className="px-2 py-0.5 rounded-full bg-[#26B784]/15 text-[#26B784] text-[10px] font-bold">
-                    {activeKhqr.currency}
+              <div className="rounded-2xl bg-[#F5F6F8] dark:bg-[#0B0E11] p-4 sm:p-5 space-y-4 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <div className="font-bold flex items-center gap-1.5 text-sm text-[#080808] dark:text-white">
+                      <QrCode className="w-4 h-4 text-[#FFD500]" />
+                      {activeKhqr.merchantName}
+                    </div>
+                    {activeKhqr.bankName && (
+                      <div className="text-[11px] text-[#8C929B] mt-0.5">{activeKhqr.bankName}</div>
+                    )}
+                  </div>
+                  <span className="px-2.5 py-1 rounded-full bg-[#26B784]/15 text-[#26B784] text-[11px] font-bold">
+                    {activeKhqr.currency} · {activeKhqr.countryCode || 'KH'}
                   </span>
                 </div>
-                <div className="flex justify-center">
-                  <img src={activeKhqr.qrImageData} alt="KHQR Payment" className="w-52 h-52 object-contain rounded-2xl bg-white p-2 border border-neutral-200" />
+
+                {/* Clean White Background KHQR Display (Un-cropped, No Overlays, Tap to Enlarge) */}
+                <button
+                  type="button"
+                  onClick={() => setKhqrZoomOpen(true)}
+                  className="w-full bg-white p-4 sm:p-6 rounded-2xl border border-neutral-200 flex flex-col items-center justify-center gap-3 cursor-zoom-in"
+                >
+                  <img
+                    src={activeKhqr.qrImageData}
+                    alt={`KHQR ${activeKhqr.merchantName}`}
+                    className="w-full max-w-[280px] max-h-[380px] object-contain mx-auto"
+                  />
+                  <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-neutral-500">
+                    <Maximize2 className="w-3.5 h-3.5" />
+                    Tap QR code to enlarge
+                  </span>
+                </button>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-center sm:text-left">
+                  {activeKhqr.merchantAccountId && (
+                    <div className="font-num text-[#8C929B]">
+                      Account ID: <strong className="text-[#080808] dark:text-white">{activeKhqr.merchantAccountId}</strong>
+                    </div>
+                  )}
+                  <div className="font-num text-[#8C929B]">
+                    Limits: <strong className="text-[#080808] dark:text-white">{Number(activeKhqr.minDeposit)} – {Number(activeKhqr.maxDeposit)} {activeKhqr.currency}</strong>
+                  </div>
                 </div>
-                {activeKhqr.merchantAccountId && (
-                  <div className="font-num text-[#8C929B]">Account ID: <strong>{activeKhqr.merchantAccountId}</strong></div>
+                {activeKhqr.instructions && (
+                  <p className="text-[#8C929B] leading-relaxed">{activeKhqr.instructions}</p>
                 )}
-                <div className="font-num text-[#8C929B]">Limits: {Number(activeKhqr.minDeposit)} – {Number(activeKhqr.maxDeposit)} {activeKhqr.currency}</div>
-                {activeKhqr.instructions && <p className="text-[#8C929B]">{activeKhqr.instructions}</p>}
               </div>
             ) : (
               <div className="rounded-2xl bg-[#F5F6F8] dark:bg-[#0B0E11] border border-dashed border-neutral-300 dark:border-neutral-700 p-4 text-center space-y-2">
@@ -447,6 +476,35 @@ export function DepositPage() {
           </div>
         )}
       </div>
+      {/* Full-Screen KHQR Lightbox Modal */}
+      {khqrZoomOpen && activeKhqr?.qrImageData && (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4"
+          onClick={() => setKhqrZoomOpen(false)}
+        >
+          <div
+            className="bg-white rounded-3xl p-4 sm:p-6 max-w-md w-full space-y-3"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between text-[#080808]">
+              <div className="font-display font-bold text-sm">{activeKhqr.merchantName}</div>
+              <button
+                type="button"
+                onClick={() => setKhqrZoomOpen(false)}
+                className="w-8 h-8 rounded-full bg-neutral-100 flex items-center justify-center"
+                aria-label="Close enlarged QR"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <img
+              src={activeKhqr.qrImageData}
+              alt={`KHQR ${activeKhqr.merchantName}`}
+              className="w-full max-h-[75vh] object-contain mx-auto"
+            />
+          </div>
+        </div>
+      )}
     </div>
   );
 }

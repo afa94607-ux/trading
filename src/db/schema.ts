@@ -732,6 +732,8 @@ export const localBankAccounts = pgTable('local_bank_accounts', {
 export const khqrConfigs = pgTable('khqr_configs', {
   id: serial('id').primaryKey(),
   merchantName: text('merchant_name').default('').notNull(),
+  bankName: text('bank_name').default('').notNull(),
+  countryCode: text('country_code').default('KH').notNull(),
   merchantAccountId: text('merchant_account_id').default('').notNull(),
   currency: text('currency').default('USD').notNull(),
   qrImageData: text('qr_image_data').default('').notNull(),
@@ -740,6 +742,17 @@ export const khqrConfigs = pgTable('khqr_configs', {
   maxDeposit: numeric('max_deposit', { precision: 20, scale: 8 }).default('50000.00000000').notNull(),
   status: text('status').default('inactive').notNull(), // 'active' | 'inactive'
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+// 39. Permanent QR Image Storage (PostgreSQL-backed, survives redeployments)
+export const paymentQrImages = pgTable('payment_qr_images', {
+  id: serial('id').primaryKey(),
+  mimeType: text('mime_type').notNull(),
+  fileName: text('file_name').default('khqr.png').notNull(),
+  byteSize: integer('byte_size').notNull(),
+  dataBase64: text('data_base64').notNull(),
+  uploadedByAdminId: integer('uploaded_by_admin_id').references(() => administrators.id, { onDelete: 'set null' }),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 
 // 38. USDT TRC20 Configuration (Admin Managed)

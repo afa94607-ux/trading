@@ -261,6 +261,8 @@ export async function ensurePlatformReferenceData(): Promise<void> {
       CREATE TABLE IF NOT EXISTS khqr_configs (
         id SERIAL PRIMARY KEY,
         merchant_name TEXT NOT NULL DEFAULT '',
+        bank_name TEXT NOT NULL DEFAULT '',
+        country_code TEXT NOT NULL DEFAULT 'KH',
         merchant_account_id TEXT NOT NULL DEFAULT '',
         currency TEXT NOT NULL DEFAULT 'USD',
         qr_image_data TEXT NOT NULL DEFAULT '',
@@ -269,6 +271,19 @@ export async function ensurePlatformReferenceData(): Promise<void> {
         max_deposit NUMERIC(20, 8) NOT NULL DEFAULT 50000.00000000,
         status TEXT NOT NULL DEFAULT 'inactive',
         updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+      )
+    `);
+    await db.execute(sql`ALTER TABLE khqr_configs ADD COLUMN IF NOT EXISTS bank_name TEXT NOT NULL DEFAULT ''`);
+    await db.execute(sql`ALTER TABLE khqr_configs ADD COLUMN IF NOT EXISTS country_code TEXT NOT NULL DEFAULT 'KH'`);
+    await db.execute(sql`
+      CREATE TABLE IF NOT EXISTS payment_qr_images (
+        id SERIAL PRIMARY KEY,
+        mime_type TEXT NOT NULL,
+        file_name TEXT NOT NULL DEFAULT 'khqr.png',
+        byte_size INTEGER NOT NULL,
+        data_base64 TEXT NOT NULL,
+        uploaded_by_admin_id INTEGER REFERENCES administrators(id) ON DELETE SET NULL,
+        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
       )
     `);
     await db.execute(sql`

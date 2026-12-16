@@ -41,6 +41,7 @@ import {
   localBankAccounts,
   khqrConfigs,
   usdtTrc20Configs,
+  paymentQrImages,
 } from '../../src/db/schema.ts';
 import { addDec } from '../services/decimal.ts';
 import {
@@ -978,7 +979,54 @@ router.get(
   return res.json({ withdrawals: rows });
 });
 
-const IMAGE_DATA_URL_RE = /^(|https:\/\/.+|data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+)$/i;
+const IMAGE_DATA_URL_RE = /^(|\/api\/public\/qr-images\/\d+|https:\/\/.+|data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+)$/i;
+
+router.post(
+  '/qr-images',
+  requireAdminAuth,
+  requireAnyPermission(['finance.transactions.review', 'settings.platform.write']),
+  async (req: AdminRequest, res) => {
+  const schema = z.object({
+    dataUrl: z.string().trim().min(20).max(7_500_000),
+    fileName: z.string().trim().max(120).optional().default('khqr.png'),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid image upload payload.' });
+  }
+  const match = parsed.data.dataUrl.match(/^data:(image\/(png|jpeg|jpg|webp));base64,([A-Za-z0-9+/=]+)$/i);
+  if (!match) {
+    return res.status(400).json({ error: 'Unsupported image format. Upload PNG, JPG, JPEG, or WebP.' });
+  }
+  const mimeType = match[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : match[1].toLowerCase();
+  const base64Data = match[3];
+  const byteSize = Buffer.byteLength(base64Data, 'base64');
+  if (byteSize <= 0 || byteSize > 5 * 1024 * 1024) {
+    return res.status(400).json({ error: 'Image file size must be between 1 byte and 5 MB.' });
+  }
+
+  const [created] = await db
+    .insert(paymentQrImages)
+    .values({
+      mimeType,
+      fileName: parsed.data.fileName.slice(0, 120),
+      byteSize,
+      dataBase64: base64Data,
+      uploadedByAdminId: req.adminUser!.id,
+    })
+    .returning({ id: paymentQrImages.id, mimeType: paymentQrImages.mimeType, byteSize: paymentQrImages.byteSize });
+
+  const imageUrl = `/api/public/qr-images/${created.id}`;
+  await recordAdminAudit({
+    adminId: req.adminUser!.id,
+    action: 'qr_image.upload',
+    resourceType: 'payment_qr_images',
+    resourceId: String(created.id),
+    newValue: { imageUrl, mimeType, byteSize },
+  });
+
+  return res.status(201).json({ id: created.id, imageUrl, mimeType, byteSize });
+});
 
 router.get(
   '/payment-management',
@@ -1136,9 +1184,11 @@ router.patch(
   async (req: AdminRequest, res) => {
   const schema = z.object({
     merchantName: z.string().trim().min(2).max(120),
+    bankName: z.string().trim().max(120).optional().default(''),
+    countryCode: z.string().trim().min(2).max(16).optional().default('KH'),
     merchantAccountId: z.string().trim().max(120).optional().default(''),
     currency: z.enum(['USD', 'KHR']).default('USD'),
-    qrImageData: z.string().trim().max(3_000_000).optional().default(''),
+    qrImageData: z.string().trim().max(7_500_000).optional().default(''),
     instructions: z.string().trim().max(600).optional().default(''),
     minDeposit: z.number().positive().default(10),
     maxDeposit: z.number().positive().default(50000),
@@ -1147,22 +1197,29 @@ router.patch(
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'Please complete all required KHQR fields.' });
   const d = parsed.data;
-  if (!IMAGE_DATA_URL_RE.test(d.qrImageData)) {
-    return res.status(400).json({ error: 'Invalid KHQR image format (PNG, JPEG, or WebP required).' });
+  if (d.minDeposit > d.maxDeposit) {
+    return res.status(400).json({ error: 'Minimum deposit cannot exceed maximum deposit.' });
   }
-  if (d.status === 'active' && !d.qrImageData) {
-    return res.status(400).json({ error: 'A genuine uploaded KHQR image is required before activating KHQR.' });
+  if (!IMAGE_DATA_URL_RE.test(d.qrImageData)) {
+    return res.status(400).json({ error: 'Invalid KHQR image format (PNG, JPG, JPEG, or WebP required).' });
   }
   const existing = await db.select().from(khqrConfigs).orderBy(khqrConfigs.id).limit(1);
+  const nextQrUrl = d.qrImageData || existing[0]?.qrImageData || '';
+  if (d.status === 'active' && !nextQrUrl) {
+    return res.status(400).json({ error: 'A genuine uploaded KHQR image is required before activating KHQR.' });
+  }
   let saved;
   if (existing.length > 0) {
+    const oldQrUrl = existing[0].qrImageData;
     const [updated] = await db
       .update(khqrConfigs)
       .set({
         merchantName: d.merchantName,
+        bankName: d.bankName,
+        countryCode: d.countryCode.toUpperCase(),
         merchantAccountId: d.merchantAccountId,
         currency: d.currency,
-        qrImageData: d.qrImageData || existing[0].qrImageData,
+        qrImageData: nextQrUrl,
         instructions: d.instructions,
         minDeposit: d.minDeposit.toFixed(8),
         maxDeposit: d.maxDeposit.toFixed(8),
@@ -1172,14 +1229,24 @@ router.patch(
       .where(eq(khqrConfigs.id, existing[0].id))
       .returning();
     saved = updated;
+
+    // Safely clean up replaced QR image row if a new permanent image replaced an old one
+    if (oldQrUrl && oldQrUrl !== nextQrUrl) {
+      const oldMatch = oldQrUrl.match(/^\/api\/public\/qr-images\/(\d+)$/);
+      if (oldMatch) {
+        await db.delete(paymentQrImages).where(eq(paymentQrImages.id, Number(oldMatch[1]))).catch(() => {});
+      }
+    }
   } else {
     const [created] = await db
       .insert(khqrConfigs)
       .values({
         merchantName: d.merchantName,
+        bankName: d.bankName,
+        countryCode: d.countryCode.toUpperCase(),
         merchantAccountId: d.merchantAccountId,
         currency: d.currency,
-        qrImageData: d.qrImageData,
+        qrImageData: nextQrUrl,
         instructions: d.instructions,
         minDeposit: d.minDeposit.toFixed(8),
         maxDeposit: d.maxDeposit.toFixed(8),
@@ -1193,7 +1260,7 @@ router.patch(
     action: 'khqr.update',
     resourceType: 'khqr_configs',
     resourceId: String(saved.id),
-    newValue: { merchantName: saved.merchantName, currency: saved.currency, status: saved.status },
+    newValue: { merchantName: saved.merchantName, bankName: saved.bankName, countryCode: saved.countryCode, currency: saved.currency, status: saved.status },
   });
   return res.json({ khqr: saved });
 });
