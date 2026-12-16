@@ -23,6 +23,8 @@ export function DepositPage() {
   const [amount, setAmount] = useState('100');
   const [txReference, setTxReference] = useState('');
   const [proofRef, setProofRef] = useState('');
+  const [receiptFileData, setReceiptFileData] = useState('');
+  const [receiptFileName, setReceiptFileName] = useState('');
   const [practiceAmount, setPracticeAmount] = useState('10000');
   const [records, setRecords] = useState<any[]>([]);
   const [pmInfo, setPmInfo] = useState<any>(null);
@@ -88,7 +90,15 @@ export function DepositPage() {
     }
     setLoading(true);
     try {
-      await apiRequest('/api/account/deposits', {
+      let finalProofRef = proofRef.trim();
+      if (receiptFileData) {
+        const up = await apiRequest<{ receiptUrl: string }>('/api/account/receipts', {
+          method: 'POST',
+          body: { dataUrl: receiptFileData, fileName: receiptFileName || 'receipt.png' },
+        });
+        finalProofRef = up.receiptUrl;
+      }
+      const res = await apiRequest<{ deposit: { recordCode: string } }>('/api/account/deposits', {
         method: 'POST',
         body: {
           method: tab,
@@ -96,14 +106,16 @@ export function DepositPage() {
           bankCode: tab === 'local_bank' && selectedBank ? selectedBank.bankName : tab === 'khqr' ? 'KHQR' : '',
           amount: Number(amount),
           txReference: txReference.trim(),
-          proofRef: proofRef.trim(),
+          proofRef: finalProofRef,
           idempotencyKey: crypto.randomUUID(),
         },
       });
       setTxReference('');
       setProofRef('');
+      setReceiptFileData('');
+      setReceiptFileName('');
       loadData(country);
-      notify('Deposit submitted for verification (Pending review).', 'success');
+      notify(`Deposit ${res.deposit.recordCode} submitted (PENDING). Balance updates after admin approval.`, 'success');
     } catch (err: any) {
       notify(err?.message || 'Unable to submit deposit.', 'error');
     } finally {
@@ -406,6 +418,28 @@ export function DepositPage() {
               placeholder="Optional payment receipt note"
               className="w-full px-3.5 py-2.5 rounded-xl bg-[#F5F6F8] dark:bg-[#0B0E11] text-sm"
             />
+            <div className="text-xs text-[#8C929B]">
+              <label className="block mb-1">Attach Payment Receipt (Optional — PNG, JPG, WebP)</label>
+              <input
+                type="file"
+                accept="image/png,image/jpeg,image/webp"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (!file) return;
+                  if (file.size > 5 * 1024 * 1024) {
+                    notify('Receipt image must be under 5 MB.', 'error');
+                    return;
+                  }
+                  const reader = new FileReader();
+                  reader.onload = () => {
+                    setReceiptFileData(String(reader.result || ''));
+                    setReceiptFileName(file.name);
+                  };
+                  reader.readAsDataURL(file);
+                }}
+                className="text-xs"
+              />
+            </div>
             <button
               type="submit"
               disabled={loading}
@@ -462,12 +496,23 @@ export function DepositPage() {
                   <div className="text-[11px] text-[#8C929B] font-num">
                     {r.recordCode} · {new Date(r.createdAt).toLocaleString()}
                   </div>
+                  {r.completedAt && (
+                    <div className="text-[10px] text-[#26B784]">
+                      Completed: {new Date(r.completedAt).toLocaleString()}
+                      {r.approvedAmount ? ` (${Number(r.approvedAmount).toFixed(2)} ${r.currency})` : ''}
+                    </div>
+                  )}
+                  {r.rejectionReason && (
+                    <div className="text-[10px] text-[#F53250]">
+                      Rejected: {r.rejectionReason}
+                    </div>
+                  )}
                 </div>
                 <div className="text-right font-num">
-                  <div className="font-bold text-[#26B784]">
+                  <div className={`font-bold ${r.status === 'rejected' ? 'text-[#F53250]' : 'text-[#26B784]'}`}>
                     +{Number(r.amount).toFixed(2)} {r.currency}
                   </div>
-                  <div className="text-[10px] text-[#8C929B] capitalize">
+                  <div className="text-[10px] font-semibold uppercase text-[#8C929B]">
                     {r.status.replace(/_/g, ' ')}
                   </div>
                 </div>

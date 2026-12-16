@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { z } from 'zod';
-import { and, desc, eq, ilike, or, sql } from 'drizzle-orm';
+import { and, desc, eq, gte, ilike, lte, or, sql } from 'drizzle-orm';
 import { db, createPool } from '../../src/db/index.ts';
 import {
   administrators,
@@ -940,8 +940,70 @@ router.get(
   '/deposits',
   requireAdminAuth,
   requireAnyPermission(['finance.deposits.read', 'finance.reports.read']),
-  async (_req, res) => {
-  const rows = await db.select().from(depositRecords).orderBy(desc(depositRecords.createdAt)).limit(200);
+  async (req, res) => {
+  const search = String(req.query.search || '').trim();
+  const method = String(req.query.method || '').trim();
+  const status = String(req.query.status || '').trim();
+  const from = String(req.query.from || '').trim();
+  const to = String(req.query.to || '').trim();
+
+  const conditions: any[] = [];
+  if (method) conditions.push(eq(depositRecords.method, method));
+  if (status) conditions.push(eq(depositRecords.status, status));
+  if (from && !Number.isNaN(Date.parse(from))) conditions.push(gte(depositRecords.createdAt, new Date(from)));
+  if (to && !Number.isNaN(Date.parse(to))) {
+    const end = new Date(to);
+    end.setHours(23, 59, 59, 999);
+    conditions.push(lte(depositRecords.createdAt, end));
+  }
+  if (search) {
+    conditions.push(
+      or(
+        ilike(depositRecords.recordCode, `%${search}%`),
+        ilike(depositRecords.referenceNote, `%${search}%`),
+        ilike(users.email, `%${search}%`),
+        ilike(users.accountNumber, `%${search}%`),
+        ilike(userProfiles.displayName, `%${search}%`)
+      )
+    );
+  }
+
+  const rows = await db
+    .select({
+      id: depositRecords.id,
+      recordCode: depositRecords.recordCode,
+      userId: depositRecords.userId,
+      playerEmail: users.email,
+      playerAccountNumber: users.accountNumber,
+      playerName: userProfiles.displayName,
+      method: depositRecords.method,
+      currency: depositRecords.currency,
+      network: depositRecords.network,
+      country: depositRecords.country,
+      bankCode: depositRecords.bankCode,
+      proofRef: depositRecords.proofRef,
+      amount: depositRecords.amount,
+      approvedAmount: depositRecords.approvedAmount,
+      referenceNote: depositRecords.referenceNote,
+      status: depositRecords.status,
+      mode: depositRecords.mode,
+      rejectionReason: depositRecords.rejectionReason,
+      reviewedByAdminId: depositRecords.reviewedByAdminId,
+      reviewerUsername: administrators.username,
+      reviewedAt: depositRecords.reviewedAt,
+      completedAt: depositRecords.completedAt,
+      creditedAt: depositRecords.creditedAt,
+      verifiedAt: depositRecords.verifiedAt,
+      verificationNote: depositRecords.verificationNote,
+      createdAt: depositRecords.createdAt,
+    })
+    .from(depositRecords)
+    .leftJoin(users, eq(depositRecords.userId, users.id))
+    .leftJoin(userProfiles, eq(depositRecords.userId, userProfiles.userId))
+    .leftJoin(administrators, eq(depositRecords.reviewedByAdminId, administrators.id))
+    .where(conditions.length > 0 ? and(...conditions) : undefined)
+    .orderBy(desc(depositRecords.createdAt))
+    .limit(200);
   return res.json({ deposits: rows });
 });
 
@@ -1411,54 +1473,169 @@ router.patch(
   return res.json({ method: updated });
 });
 
+router.post(
+  '/deposits/:id/verify',
+  requireAdminAuth,
+  requireAnyPermission(['finance.transactions.review']),
+  async (req: AdminRequest, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id)) return res.status(400).json({ error: 'Invalid deposit ID.' });
+  const manualNote = String(req.body?.note || '').trim();
+
+  try {
+    const [dep] = await db.select().from(depositRecords).where(eq(depositRecords.id, id)).limit(1);
+    if (!dep) return res.status(404).json({ error: 'Deposit record not found.' });
+    if (dep.method === 'practice_grant') {
+      return res.status(400).json({ error: 'Practice credit grants cannot be verified as real deposits.' });
+    }
+    if (dep.status === 'completed' || dep.status === 'approved' || dep.status === 'rejected') {
+      return res.status(409).json({ error: `Deposit already finalized (${dep.status}).` });
+    }
+
+    let verificationNote = manualNote || 'Admin verified recipient, amount, and transaction reference.';
+    if (dep.method === 'usdt_trc20') {
+      const txHash = dep.referenceNote.trim();
+      if (!/^[a-fA-F0-9]{64}$/.test(txHash)) {
+        verificationNote = `Warning: TxHash format is not a standard 64-hex TRON hash (${txHash}). ${manualNote}`.trim();
+      } else {
+        try {
+          const tronRes = await fetch(`https://api.trongrid.io/v1/transactions/${txHash}`, {
+            signal: AbortSignal.timeout(5000),
+          });
+          if (tronRes.ok) {
+            const tronJson: any = await tronRes.json().catch(() => null);
+            const contractRet = tronJson?.data?.[0]?.ret?.[0]?.contractRet;
+            verificationNote = contractRet
+              ? `TRON network lookup: ${contractRet} (TxID ${txHash.slice(0, 12)}...). ${manualNote}`.trim()
+              : `TRON network lookup: Transaction not found on mainnet yet. ${manualNote}`.trim();
+          }
+        } catch {
+          verificationNote = `TRON lookup unavailable; manual verification note: ${manualNote || 'Checked'}`.trim();
+        }
+      }
+    }
+
+    const now = new Date();
+    const [updated] = await db
+      .update(depositRecords)
+      .set({
+        status: 'under_review',
+        verifiedAt: now,
+        verificationNote: verificationNote.slice(0, 400),
+        reviewedByAdminId: req.adminUser!.id,
+        reviewedAt: now,
+      })
+      .where(eq(depositRecords.id, id))
+      .returning();
+
+    await recordAdminAudit({
+      adminId: req.adminUser!.id,
+      action: 'deposit.verify',
+      resourceType: 'deposit_records',
+      resourceId: dep.recordCode,
+      newValue: { status: 'under_review', verificationNote },
+    });
+
+    return res.json({ deposit: updated });
+  } catch (error: any) {
+    return res.status(500).json({ error: error?.message || 'Unable to verify deposit.' });
+  }
+});
+
 router.patch(
   '/deposits/:id',
   requireAdminAuth,
   requireAnyPermission(['finance.transactions.review']),
   async (req: AdminRequest, res) => {
   const id = Number(req.params.id);
-  const status = String(req.body?.status || '');
-  if (!Number.isInteger(id) || !['under_review', 'approved', 'rejected', 'completed'].includes(status)) {
+  const rawStatus = String(req.body?.status || '');
+  const reason = String(req.body?.reason || '').trim();
+  const requestedApprovedAmount = req.body?.approvedAmount !== undefined ? Number(req.body.approvedAmount) : undefined;
+  if (!Number.isInteger(id) || !['under_review', 'approved', 'rejected', 'completed'].includes(rawStatus)) {
     return res.status(400).json({ error: 'Invalid deposit review request.' });
   }
+  if (rawStatus === 'rejected' && reason.length < 3) {
+    return res.status(400).json({ error: 'A rejection reason (min 3 characters) is required.' });
+  }
+  const targetStatus = rawStatus === 'approved' || rawStatus === 'completed' ? 'completed' : rawStatus;
+
   try {
     const result = await db.transaction(async (tx) => {
       const [dep] = await tx.select().from(depositRecords).where(eq(depositRecords.id, id)).for('update').limit(1);
       if (!dep) throw new Error('Deposit record not found.');
-      if (dep.status === 'approved' || dep.status === 'completed' || dep.status === 'rejected') {
-        throw new Error(`Deposit already finalized (${dep.status}).`);
+      if (dep.method === 'practice_grant') {
+        throw new Error('Practice credit grants are separate and cannot be approved as real deposits.');
       }
-      const [updated] = await tx.update(depositRecords).set({ status }).where(eq(depositRecords.id, id)).returning();
-      if (status === 'approved' || status === 'completed') {
+      if (dep.creditedAt || dep.status === 'approved' || dep.status === 'completed' || dep.status === 'rejected') {
+        throw new Error(`Deposit already finalized (${dep.status}). Duplicate action blocked.`);
+      }
+
+      const now = new Date();
+      if (targetStatus === 'completed') {
+        const creditAmtNum = requestedApprovedAmount !== undefined ? requestedApprovedAmount : Number(dep.amount);
+        if (!Number.isFinite(creditAmtNum) || creditAmtNum <= 0) {
+          throw new Error('Approved deposit amount must be greater than 0.');
+        }
+        const creditAmtStr = creditAmtNum.toFixed(8);
+        const [updated] = await tx
+          .update(depositRecords)
+          .set({
+            status: 'completed',
+            approvedAmount: creditAmtStr,
+            reviewedByAdminId: req.adminUser!.id,
+            reviewedAt: now,
+            completedAt: now,
+            creditedAt: now,
+          })
+          .where(eq(depositRecords.id, id))
+          .returning();
+
         const [wallet] = await tx
           .select()
           .from(practiceWallets)
           .where(and(eq(practiceWallets.userId, dep.userId), eq(practiceWallets.currency, 'USDT')))
           .for('update');
-        if (wallet) {
-          const nextBal = addDec(wallet.availableBalance, dep.amount);
-          await tx.update(practiceWallets).set({ availableBalance: nextBal, updatedAt: new Date() }).where(eq(practiceWallets.id, wallet.id));
-          await tx.insert(ledgerEntries).values({
-            userId: dep.userId,
-            currency: 'USDT',
-            entryType: 'deposit_approved',
-            amount: dep.amount,
-            balanceAfter: nextBal,
-            referenceType: 'deposit',
-            referenceId: dep.recordCode,
-            description: `Admin ${status} deposit (${dep.method})`,
-          });
-        }
+        if (!wallet) throw new Error('Player USDT wallet not found.');
+
+        const nextBal = addDec(wallet.availableBalance, creditAmtStr);
+        await tx
+          .update(practiceWallets)
+          .set({ availableBalance: nextBal, updatedAt: now })
+          .where(eq(practiceWallets.id, wallet.id));
+
+        await tx.insert(ledgerEntries).values({
+          userId: dep.userId,
+          currency: 'USDT',
+          entryType: 'deposit_completed',
+          amount: creditAmtStr,
+          balanceAfter: nextBal,
+          referenceType: 'deposit',
+          referenceId: dep.recordCode,
+          description: `Admin approved & completed deposit (${dep.method})`,
+        });
+
+        return updated;
       }
+
+      const [updated] = await tx
+        .update(depositRecords)
+        .set({
+          status: targetStatus,
+          rejectionReason: targetStatus === 'rejected' ? reason : dep.rejectionReason,
+          reviewedByAdminId: req.adminUser!.id,
+          reviewedAt: now,
+        })
+        .where(eq(depositRecords.id, id))
+        .returning();
       return updated;
     });
     await recordAdminAudit({
       adminId: req.adminUser!.id,
-      action: `deposit.${status}`,
+      action: `deposit.${targetStatus}`,
       resourceType: 'deposit_records',
       resourceId: result.recordCode,
-      newValue: { status },
-      reason: String(req.body?.reason || `Deposit ${status}`),
+      newValue: { status: targetStatus, approvedAmount: result.approvedAmount, rejectionReason: result.rejectionReason },
+      reason: reason || `Deposit ${targetStatus}`,
     });
     return res.json({ deposit: result });
   } catch (error: any) {

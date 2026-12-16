@@ -18,6 +18,7 @@ import {
   localBankAccounts,
   khqrConfigs,
   usdtTrc20Configs,
+  paymentQrImages,
 } from '../../src/db/schema.ts';
 import { requireAuth, getClientIp, type AuthRequest } from '../middleware/auth.ts';
 import { getUserAccountSummary } from '../services/tradingEngine.ts';
@@ -330,6 +331,37 @@ const depositCreateSchema = z.object({
   idempotencyKey: z.string().trim().min(8).max(96).optional(),
 });
 
+router.post('/receipts', requireAuth, async (req: AuthRequest, res) => {
+  const schema = z.object({
+    dataUrl: z.string().trim().min(20).max(7_500_000),
+    fileName: z.string().trim().max(120).optional().default('receipt.png'),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid receipt image payload.' });
+  }
+  const match = parsed.data.dataUrl.match(/^data:(image\/(png|jpeg|jpg|webp));base64,([A-Za-z0-9+/=]+)$/i);
+  if (!match) {
+    return res.status(400).json({ error: 'Unsupported receipt format. Upload PNG, JPG, JPEG, or WebP.' });
+  }
+  const mimeType = match[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : match[1].toLowerCase();
+  const base64Data = match[3];
+  const byteSize = Buffer.byteLength(base64Data, 'base64');
+  if (byteSize <= 0 || byteSize > 5 * 1024 * 1024) {
+    return res.status(400).json({ error: 'Receipt image must be under 5 MB.' });
+  }
+  const [created] = await db
+    .insert(paymentQrImages)
+    .values({
+      mimeType,
+      fileName: parsed.data.fileName.slice(0, 120),
+      byteSize,
+      dataBase64: base64Data,
+    })
+    .returning({ id: paymentQrImages.id });
+  return res.status(201).json({ receiptUrl: `/api/public/qr-images/${created.id}` });
+});
+
 // Deposit interface endpoint: accepts requests only for active Admin-configured or provider-connected methods
 router.post('/deposits', requireAuth, async (req: AuthRequest, res) => {
   const readiness = getPaymentProviderReadiness();
@@ -340,6 +372,16 @@ router.post('/deposits', requireAuth, async (req: AuthRequest, res) => {
 
   const { method, country, bankCode, amount, txReference, proofRef, idempotencyKey } = parsed.data;
   try {
+    if (idempotencyKey) {
+      const existingByKey = await db
+        .select()
+        .from(depositRecords)
+        .where(and(eq(depositRecords.userId, req.authUser!.id), eq(depositRecords.idempotencyKey, idempotencyKey)))
+        .limit(1);
+      if (existingByKey.length > 0) {
+        return res.status(200).json({ deposit: existingByKey[0] });
+      }
+    }
     const [activeBanks, khqrRows, usdtRows] = await Promise.all([
       db.select().from(localBankAccounts).where(and(eq(localBankAccounts.status, 'active'), eq(localBankAccounts.countryCode, country.toUpperCase()))),
       db.select().from(khqrConfigs).where(eq(khqrConfigs.status, 'active')).limit(1),
