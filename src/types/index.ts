@@ -8,7 +8,9 @@ export interface UserProfile {
   maskedEmail: string;
   phone: string | null;
   emailVerified: boolean;
+  phoneVerified?: boolean;
   twoFactorEnabled: boolean;
+  kycStatus?: string;
   country: string;
   language: LanguageCode;
   theme: 'light' | 'dark';

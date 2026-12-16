@@ -11,6 +11,7 @@ import { AccountPage } from './pages/AccountPage.tsx';
 import { DepositPage } from './pages/DepositPage.tsx';
 import { WithdrawPage } from './pages/WithdrawPage.tsx';
 import { SettingsPage } from './pages/SettingsPage.tsx';
+import { KycPage } from './pages/KycPage.tsx';
 import {
   LoginPage,
   RegisterPage,
@@ -149,6 +150,14 @@ export default function App() {
             element={
               <AppShell>
                 <SettingsPage />
+              </AppShell>
+            }
+          />
+          <Route
+            path="/kyc"
+            element={
+              <AppShell>
+                <KycPage />
               </AppShell>
             }
           />

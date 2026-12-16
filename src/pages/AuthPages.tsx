@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
-import { ArrowLeft, ShieldCheck, Mail, Lock, KeyRound, CheckCircle2, Copy } from 'lucide-react';
+import { ArrowLeft, ShieldCheck, Mail, Lock, KeyRound, CheckCircle2, Copy, Eye, EyeOff, Phone, UserCheck } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
 import { BrandLogo } from '../components/BrandLogo.tsx';
 import { apiRequest } from '../services/api.ts';
@@ -47,26 +47,36 @@ function AuthCardShell({
 export function LoginPage() {
   const navigate = useNavigate();
   const { signInWithGoogle, setSessionToken, notify } = useApp();
-  const [email, setEmail] = useState('');
+  const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [rememberMe, setRememberMe] = useState(true);
   const [totpCode, setTotpCode] = useState('');
   const [needs2FA, setNeeds2FA] = useState(false);
+  const [needsEmailVerify, setNeedsEmailVerify] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
+    setNeedsEmailVerify(false);
     setLoading(true);
     try {
       const res = await apiRequest<{
         token?: string;
         requiresTwoFactor?: boolean;
         message?: string;
+        user?: { kycStatus?: string };
       }>('/api/auth/login', {
         method: 'POST',
         auth: false,
-        body: { email, password, totpCode: needs2FA ? totpCode : undefined },
+        body: {
+          identifier: identifier.trim(),
+          password,
+          rememberMe,
+          totpCode: needs2FA ? totpCode : undefined,
+        },
       });
 
       if (res.requiresTwoFactor) {
@@ -74,10 +84,17 @@ export function LoginPage() {
         notify('Please enter your 6-digit 2FA authenticator code.', 'info');
       } else if (res.token) {
         await setSessionToken(res.token);
-        notify('Welcome back to Aurex Exchange.', 'success');
+        if (res.user?.kycStatus && res.user.kycStatus !== 'verified') {
+          notify('Signed in. Complete Identity Verification (KYC) in Account Settings when ready.', 'info');
+        } else {
+          notify('Welcome back to Aurex Trading.', 'success');
+        }
         navigate('/account');
       }
     } catch (err: any) {
+      if (err?.data?.requiresEmailVerification) {
+        setNeedsEmailVerify(true);
+      }
       setError(err?.message || 'Sign in failed.');
     } finally {
       setLoading(false);
@@ -99,8 +116,8 @@ export function LoginPage() {
 
   return (
     <AuthCardShell
-      title="Sign In to Aurex"
-      subtitle="Access your independent PostgreSQL-backed paper-trading portfolio and contract history."
+      title="Sign In to Aurex Trading"
+      subtitle="Access your Aurex Trading portfolio, security center, and verified order history."
     >
       <button
         type="button"
@@ -114,27 +131,32 @@ export function LoginPage() {
 
       <div className="my-5 flex items-center gap-3 text-xs text-[#8C929B]">
         <div className="h-px flex-1 bg-neutral-200 dark:bg-neutral-800" />
-        <span>or sign in with email</span>
+        <span>or sign in with email or phone</span>
         <div className="h-px flex-1 bg-neutral-200 dark:bg-neutral-800" />
       </div>
 
       {error && (
-        <div className="mb-4 rounded-xl bg-[#F53250]/10 border border-[#F53250]/30 px-3.5 py-2.5 text-xs text-[#F53250]">
-          {error}
+        <div className="mb-4 rounded-xl bg-[#F53250]/10 border border-[#F53250]/30 px-3.5 py-2.5 text-xs text-[#F53250] space-y-1.5">
+          <div>{error}</div>
+          {needsEmailVerify && (
+            <Link to="/verify-email" className="inline-block font-semibold underline text-[#080808] dark:text-[#FFD500]">
+              Verify your email address →
+            </Link>
+          )}
         </div>
       )}
 
       <form onSubmit={handleSubmit} className="space-y-4">
         <div>
-          <label className="block text-xs font-medium text-[#8C929B] mb-1.5">Email Address</label>
+          <label className="block text-xs font-medium text-[#8C929B] mb-1.5">Email or Phone Number</label>
           <div className="relative">
             <Mail className="w-4 h-4 text-[#8C929B] absolute left-3.5 top-3.5" />
             <input
-              type="email"
+              type="text"
               required
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              placeholder="name@example.com"
+              value={identifier}
+              onChange={(e) => setIdentifier(e.target.value)}
+              placeholder="name@example.com or +855..."
               className="w-full pl-10 pr-4 py-3 rounded-xl bg-[#F5F6F8] dark:bg-[#0B0E11] border border-neutral-200 dark:border-neutral-800 text-sm focus:outline-none focus:border-[#FFD500]"
             />
           </div>
@@ -150,15 +172,33 @@ export function LoginPage() {
           <div className="relative">
             <Lock className="w-4 h-4 text-[#8C929B] absolute left-3.5 top-3.5" />
             <input
-              type="password"
+              type={showPassword ? 'text' : 'password'}
               required
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               placeholder="Enter password"
-              className="w-full pl-10 pr-4 py-3 rounded-xl bg-[#F5F6F8] dark:bg-[#0B0E11] border border-neutral-200 dark:border-neutral-800 text-sm focus:outline-none focus:border-[#FFD500]"
+              className="w-full pl-10 pr-10 py-3 rounded-xl bg-[#F5F6F8] dark:bg-[#0B0E11] border border-neutral-200 dark:border-neutral-800 text-sm focus:outline-none focus:border-[#FFD500]"
             />
+            <button
+              type="button"
+              onClick={() => setShowPassword((v) => !v)}
+              aria-label={showPassword ? 'Hide password' : 'Show password'}
+              className="absolute right-3 top-3 text-[#8C929B] hover:text-[#080808] dark:hover:text-white"
+            >
+              {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+            </button>
           </div>
         </div>
+
+        <label className="flex items-center gap-2 text-xs text-[#8C929B] cursor-pointer">
+          <input
+            type="checkbox"
+            checked={rememberMe}
+            onChange={(e) => setRememberMe(e.target.checked)}
+            className="accent-[#FFD500]"
+          />
+          <span>Remember me on this device (30 days)</span>
+        </label>
 
         {needs2FA && (
           <div>
@@ -171,7 +211,7 @@ export function LoginPage() {
               maxLength={6}
               required
               value={totpCode}
-              onChange={(e) => setTotpCode(e.target.value)}
+              onChange={(e) => setTotpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
               placeholder="000000"
               className="w-full px-4 py-3 rounded-xl bg-[#F5F6F8] dark:bg-[#0B0E11] border border-[#FFD500] font-num text-center tracking-widest text-base focus:outline-none"
             />
@@ -188,9 +228,9 @@ export function LoginPage() {
       </form>
 
       <p className="mt-6 text-center text-xs text-[#8C929B]">
-        New to Aurex?{' '}
+        New to Aurex Trading?{' '}
         <Link to="/register" className="font-semibold text-[#080808] dark:text-[#FFD500] hover:underline">
-          Create a practice account
+          Create an account
         </Link>
       </p>
     </AuthCardShell>
@@ -225,21 +265,33 @@ export function RegisterPage() {
   const [params] = useSearchParams();
   const { setSessionToken, signInWithGoogle, notify } = useApp();
 
+  const [regMethod, setRegMethod] = useState<'email' | 'phone'>('email');
+  const [smsConfigured, setSmsConfigured] = useState<boolean>(false);
+  const [step, setStep] = useState<1 | 2>(1);
   const [username, setUsername] = useState('');
   const [email, setEmail] = useState(params.get('email') || '');
   const [phone, setPhone] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [showConfirmPassword, setShowConfirmPassword] = useState(false);
   const [verificationCode, setVerificationCode] = useState('');
   const [codeVerified, setCodeVerified] = useState(false);
   const [verifyingCode, setVerifyingCode] = useState(false);
   const [country, setCountry] = useState('United States');
   const [acceptTerms, setAcceptTerms] = useState(false);
+  const [acceptPrivacy, setAcceptPrivacy] = useState(false);
   const [codeMessage, setCodeMessage] = useState('');
   const [cooldown, setCooldown] = useState(0);
   const [sendingCode, setSendingCode] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+
+  React.useEffect(() => {
+    apiRequest<{ smsConfigured?: boolean }>('/api/auth/providers', { auth: false })
+      .then((res) => setSmsConfigured(Boolean(res.smsConfigured)))
+      .catch(() => {});
+  }, []);
 
   React.useEffect(() => {
     if (cooldown <= 0) return;
@@ -248,10 +300,23 @@ export function RegisterPage() {
   }, [cooldown]);
 
   const selectedCountry = COUNTRIES.find((c) => c.name === country) || COUNTRIES[2];
+  const pwRules = {
+    length: password.length >= 8,
+    upper: /[A-Z]/.test(password),
+    lower: /[a-z]/.test(password),
+    number: /\d/.test(password),
+    match: password.length > 0 && password === confirmPassword,
+  };
+  const passwordValid = pwRules.length && pwRules.upper && pwRules.lower && pwRules.number && pwRules.match;
 
   const handleRequestCode = async () => {
-    if (!email.includes('@')) {
+    const target = regMethod === 'phone' ? `${selectedCountry.dial}${phone.replace(/\D/g, '')}` : email;
+    if (regMethod === 'email' && !email.includes('@')) {
       setError('Enter a valid email address before requesting a code.');
+      return;
+    }
+    if (regMethod === 'phone' && phone.replace(/\D/g, '').length < 6) {
+      setError('Enter a valid phone number before requesting a code.');
       return;
     }
     if (cooldown > 0 || sendingCode) return;
@@ -265,7 +330,7 @@ export function RegisterPage() {
       }>('/api/auth/request-code', {
         method: 'POST',
         auth: false,
-        body: { target: email, purpose: 'register' },
+        body: { target, purpose: 'register' },
       });
       setCooldown(res.cooldownSeconds || 60);
       setCodeVerified(false);
@@ -295,6 +360,7 @@ export function RegisterPage() {
       });
       setCodeVerified(Boolean(res.valid));
       setCodeMessage(res.message);
+      if (res.valid) setStep(2);
     } catch (err: any) {
       setCodeVerified(false);
       setError(err?.message || 'Invalid or expired verification code.');
@@ -306,24 +372,34 @@ export function RegisterPage() {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
+    if (!passwordValid) {
+      setError('Please meet all password strength requirements and confirm your password.');
+      return;
+    }
+    if (!acceptTerms || !acceptPrivacy) {
+      setError('Please accept both the Terms & Conditions and Privacy Policy.');
+      return;
+    }
     setLoading(true);
     try {
       const res = await apiRequest<{ token: string }>('/api/auth/register', {
         method: 'POST',
         auth: false,
         body: {
+          method: regMethod,
           username,
           email,
-          phone,
+          phone: phone ? `${selectedCountry.dial} ${phone}`.trim() : '',
           password,
           confirmPassword,
           verificationCode,
           country,
           acceptTerms,
+          acceptPrivacy,
         },
       });
       await setSessionToken(res.token);
-      notify('Practice account created with 100,000.00 USDT virtual credits.', 'success');
+      notify('Aurex Trading account created! Complete KYC verification in Account Settings.', 'success');
       navigate('/account');
     } catch (err: any) {
       setError(err?.message || 'Registration failed.');
@@ -334,9 +410,62 @@ export function RegisterPage() {
 
   return (
     <AuthCardShell
-      title="Create Practice Account"
-      subtitle="Every registered user receives an isolated PostgreSQL account with 100,000 USDT virtual practice credits."
+      title="Create Aurex Trading Account"
+      subtitle="Step-by-step verified onboarding with isolated PostgreSQL account security."
     >
+      {/* Progress Indicator */}
+      <div className="mb-5 grid grid-cols-3 gap-2 text-[11px] font-semibold">
+        <div className={`px-2.5 py-2 rounded-xl border text-center ${step === 1 ? 'bg-[#FFD500]/20 border-[#FFD500] text-[#080808] dark:text-white' : 'bg-[#26B784]/10 border-[#26B784]/40 text-[#26B784]'}`}>
+          1. Verify Contact
+        </div>
+        <div className={`px-2.5 py-2 rounded-xl border text-center ${step === 2 ? 'bg-[#FFD500]/20 border-[#FFD500] text-[#080808] dark:text-white' : 'bg-[#F5F6F8] dark:bg-[#0B0E11] border-neutral-200 dark:border-neutral-800 text-[#8C929B]'}`}>
+          2. Password &amp; Terms
+        </div>
+        <div className="px-2.5 py-2 rounded-xl border bg-[#F5F6F8] dark:bg-[#0B0E11] border-neutral-200 dark:border-neutral-800 text-[#8C929B] text-center">
+          3. Dashboard
+        </div>
+      </div>
+
+      {/* Email / Phone Switcher */}
+      <div className="grid grid-cols-2 gap-2 p-1 rounded-xl bg-[#F5F6F8] dark:bg-[#0B0E11] border border-neutral-200 dark:border-neutral-800 mb-4">
+        <button
+          type="button"
+          onClick={() => {
+            setRegMethod('email');
+            setError('');
+          }}
+          className={`py-2 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition-colors ${
+            regMethod === 'email'
+              ? 'bg-[#FFD500] text-[#080808]'
+              : 'text-[#8C929B] hover:text-[#080808] dark:hover:text-white'
+          }`}
+        >
+          <Mail className="w-3.5 h-3.5" />
+          Email
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setRegMethod('phone');
+            setError('');
+          }}
+          className={`py-2 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition-colors ${
+            regMethod === 'phone'
+              ? 'bg-[#FFD500] text-[#080808]'
+              : 'text-[#8C929B] hover:text-[#080808] dark:hover:text-white'
+          }`}
+        >
+          <Phone className="w-3.5 h-3.5" />
+          Phone
+        </button>
+      </div>
+
+      {regMethod === 'phone' && !smsConfigured && (
+        <div className="mb-4 rounded-xl bg-amber-500/10 border border-amber-500/30 px-3.5 py-2.5 text-xs text-amber-700 dark:text-amber-300">
+          SMS verification provider is not configured in the backend yet. Please switch to <strong>Email</strong> registration or use <strong>Google Sign-In</strong> below.
+        </div>
+      )}
+
       <button
         type="button"
         disabled={loading}
@@ -381,6 +510,21 @@ export function RegisterPage() {
         </div>
 
         <div>
+          <label className="block text-xs font-medium text-[#8C929B] mb-1">Country / Region</label>
+          <select
+            value={country}
+            onChange={(e) => setCountry(e.target.value)}
+            className="w-full px-3.5 py-2.5 rounded-xl bg-[#F5F6F8] dark:bg-[#0B0E11] border border-neutral-200 dark:border-neutral-800 text-sm"
+          >
+            {COUNTRIES.map((c) => (
+              <option key={c.code} value={c.name}>
+                {c.name} ({c.code} {c.dial})
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <div>
           <label className="block text-xs font-medium text-[#8C929B] mb-1">Email Address</label>
           <input
             type="email"
@@ -394,7 +538,26 @@ export function RegisterPage() {
 
         <div>
           <label className="block text-xs font-medium text-[#8C929B] mb-1">
-            Email Verification Code
+            Phone Number ({regMethod === 'phone' ? `Required — ${selectedCountry.dial}` : `Optional — ${selectedCountry.dial}`})
+          </label>
+          <div className="flex gap-2">
+            <span className="px-3 py-2.5 rounded-xl bg-[#F5F6F8] dark:bg-[#0B0E11] border border-neutral-200 dark:border-neutral-800 text-xs font-num font-semibold flex items-center">
+              {selectedCountry.dial}
+            </span>
+            <input
+              type="tel"
+              required={regMethod === 'phone'}
+              value={phone}
+              onChange={(e) => setPhone(e.target.value)}
+              placeholder="Phone number"
+              className="flex-1 px-3.5 py-2.5 rounded-xl bg-[#F5F6F8] dark:bg-[#0B0E11] border border-neutral-200 dark:border-neutral-800 text-sm focus:outline-none focus:border-[#FFD500]"
+            />
+          </div>
+        </div>
+
+        <div>
+          <label className="block text-xs font-medium text-[#8C929B] mb-1">
+            6-Digit Verification Code
           </label>
           <div className="flex gap-2">
             <input
@@ -407,7 +570,7 @@ export function RegisterPage() {
                 setCodeVerified(false);
                 setVerificationCode(e.target.value.replace(/\D/g, '').slice(0, 6));
               }}
-              placeholder="6-digit numeric code"
+              placeholder="6-digit OTP"
               className="flex-1 px-3.5 py-2.5 rounded-xl bg-[#F5F6F8] dark:bg-[#0B0E11] border border-neutral-200 dark:border-neutral-800 text-sm font-num tracking-widest focus:outline-none focus:border-[#FFD500]"
             />
             <button
@@ -433,76 +596,104 @@ export function RegisterPage() {
           </div>
         </div>
 
-        <div>
-          <label className="block text-xs font-medium text-[#8C929B] mb-1">
-            Phone Number (Optional — {selectedCountry.dial})
-          </label>
-          <input
-            type="tel"
-            value={phone}
-            onChange={(e) => setPhone(e.target.value)}
-            placeholder={`${selectedCountry.dial} ...`}
-            className="w-full px-3.5 py-2.5 rounded-xl bg-[#F5F6F8] dark:bg-[#0B0E11] border border-neutral-200 dark:border-neutral-800 text-sm focus:outline-none focus:border-[#FFD500]"
-          />
-        </div>
-
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div>
             <label className="block text-xs font-medium text-[#8C929B] mb-1">Password</label>
-            <input
-              type="password"
-              required
-              minLength={8}
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              placeholder="8+ characters"
-              className="w-full px-3.5 py-2.5 rounded-xl bg-[#F5F6F8] dark:bg-[#0B0E11] border border-neutral-200 dark:border-neutral-800 text-sm focus:outline-none focus:border-[#FFD500]"
-            />
+            <div className="relative">
+              <input
+                type={showPassword ? 'text' : 'password'}
+                required
+                minLength={8}
+                value={password}
+                onChange={(e) => {
+                  setPassword(e.target.value);
+                  if (step === 1 && e.target.value.length > 0) setStep(2);
+                }}
+                placeholder="8+ chars (Aa1)"
+                className="w-full pl-3.5 pr-9 py-2.5 rounded-xl bg-[#F5F6F8] dark:bg-[#0B0E11] border border-neutral-200 dark:border-neutral-800 text-sm focus:outline-none focus:border-[#FFD500]"
+              />
+              <button
+                type="button"
+                onClick={() => setShowPassword((v) => !v)}
+                aria-label={showPassword ? 'Hide password' : 'Show password'}
+                className="absolute right-2.5 top-2.5 text-[#8C929B]"
+              >
+                {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+              </button>
+            </div>
           </div>
           <div>
             <label className="block text-xs font-medium text-[#8C929B] mb-1">Confirm Password</label>
-            <input
-              type="password"
-              required
-              minLength={8}
-              value={confirmPassword}
-              onChange={(e) => setConfirmPassword(e.target.value)}
-              placeholder="Repeat password"
-              className="w-full px-3.5 py-2.5 rounded-xl bg-[#F5F6F8] dark:bg-[#0B0E11] border border-neutral-200 dark:border-neutral-800 text-sm focus:outline-none focus:border-[#FFD500]"
-            />
+            <div className="relative">
+              <input
+                type={showConfirmPassword ? 'text' : 'password'}
+                required
+                minLength={8}
+                value={confirmPassword}
+                onChange={(e) => setConfirmPassword(e.target.value)}
+                placeholder="Repeat password"
+                className="w-full pl-3.5 pr-9 py-2.5 rounded-xl bg-[#F5F6F8] dark:bg-[#0B0E11] border border-neutral-200 dark:border-neutral-800 text-sm focus:outline-none focus:border-[#FFD500]"
+              />
+              <button
+                type="button"
+                onClick={() => setShowConfirmPassword((v) => !v)}
+                aria-label={showConfirmPassword ? 'Hide confirm password' : 'Show confirm password'}
+                className="absolute right-2.5 top-2.5 text-[#8C929B]"
+              >
+                {showConfirmPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+              </button>
+            </div>
           </div>
         </div>
 
-        <div>
-          <label className="block text-xs font-medium text-[#8C929B] mb-1">Country / Region</label>
-          <select
-            value={country}
-            onChange={(e) => setCountry(e.target.value)}
-            className="w-full px-3.5 py-2.5 rounded-xl bg-[#F5F6F8] dark:bg-[#0B0E11] border border-neutral-200 dark:border-neutral-800 text-sm"
-          >
-            {COUNTRIES.map((c) => (
-              <option key={c.code} value={c.name}>
-                {c.name} ({c.code} {c.dial})
-              </option>
-            ))}
-          </select>
+        {/* Password strength checklist */}
+        <div className="grid grid-cols-2 gap-1.5 text-[11px] bg-[#F5F6F8] dark:bg-[#0B0E11] rounded-xl p-2.5 border border-neutral-200/70 dark:border-neutral-800">
+          <span className={pwRules.length ? 'text-[#26B784] font-semibold' : 'text-[#8C929B]'}>
+            {pwRules.length ? '✓' : '•'} At least 8 characters
+          </span>
+          <span className={pwRules.upper ? 'text-[#26B784] font-semibold' : 'text-[#8C929B]'}>
+            {pwRules.upper ? '✓' : '•'} 1 uppercase letter
+          </span>
+          <span className={pwRules.lower ? 'text-[#26B784] font-semibold' : 'text-[#8C929B]'}>
+            {pwRules.lower ? '✓' : '•'} 1 lowercase letter
+          </span>
+          <span className={pwRules.number && pwRules.match ? 'text-[#26B784] font-semibold' : 'text-[#8C929B]'}>
+            {pwRules.number && pwRules.match ? '✓' : '•'} Number &amp; match
+          </span>
         </div>
 
-        <label className="flex items-start gap-2.5 text-xs text-[#8C929B] cursor-pointer pt-1">
-          <input
-            type="checkbox"
-            checked={acceptTerms}
-            onChange={(e) => setAcceptTerms(e.target.checked)}
-            className="mt-0.5 accent-[#FFD500]"
-          />
-          <span>
-            I acknowledge this platform operates in paper-trading mode with virtual credits only, and accept the{' '}
-            <Link to="/settings" className="underline text-[#080808] dark:text-white">
-              Terms & Risk Disclosure
-            </Link>
-            .
-          </span>
-        </label>
+        <div className="space-y-2 pt-1">
+          <label className="flex items-start gap-2.5 text-xs text-[#8C929B] cursor-pointer">
+            <input
+              type="checkbox"
+              checked={acceptTerms}
+              onChange={(e) => setAcceptTerms(e.target.checked)}
+              className="mt-0.5 accent-[#FFD500]"
+            />
+            <span>
+              I accept the{' '}
+              <Link to="/settings" className="underline text-[#080808] dark:text-white">
+                Terms &amp; Conditions and Risk Disclosure
+              </Link>{' '}
+              (paper-trading simulation credits only).
+            </span>
+          </label>
+          <label className="flex items-start gap-2.5 text-xs text-[#8C929B] cursor-pointer">
+            <input
+              type="checkbox"
+              checked={acceptPrivacy}
+              onChange={(e) => setAcceptPrivacy(e.target.checked)}
+              className="mt-0.5 accent-[#FFD500]"
+            />
+            <span>
+              I accept the{' '}
+              <Link to="/settings" className="underline text-[#080808] dark:text-white">
+                Privacy Policy
+              </Link>{' '}
+              and consent to identity and security verification.
+            </span>
+          </label>
+        </div>
 
         <button
           type="submit"

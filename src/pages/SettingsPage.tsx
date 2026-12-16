@@ -13,6 +13,8 @@ import {
   Bell,
   FileText,
   MailCheck,
+  ShieldCheck,
+  Trash2,
 } from 'lucide-react';
 import { apiRequest } from '../services/api.ts';
 import { useApp } from '../hooks/useAppContext.tsx';
@@ -49,6 +51,12 @@ export function SettingsPage() {
   // Security & Sessions
   const [securityEvents, setSecurityEvents] = useState<any[]>([]);
   const [activeSessions, setActiveSessions] = useState<any[]>([]);
+  const [whitelist, setWhitelist] = useState<any[]>([]);
+  const [wlCurrency, setWlCurrency] = useState('USDT');
+  const [wlNetwork, setWlNetwork] = useState('TRC20');
+  const [wlLabel, setWlLabel] = useState('');
+  const [wlAddress, setWlAddress] = useState('');
+  const [wlTotp, setWlTotp] = useState('');
 
   useEffect(() => {
     if (user) {
@@ -68,6 +76,42 @@ export function SettingsPage() {
         setActiveSessions(res.sessions || []);
       })
       .catch(() => {});
+    apiRequest<{ addresses: any[] }>('/api/account/whitelist')
+      .then((res) => setWhitelist(res.addresses || []))
+      .catch(() => {});
+  };
+
+  const handleAddWhitelist = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      await apiRequest('/api/account/whitelist', {
+        method: 'POST',
+        body: {
+          currency: wlCurrency,
+          network: wlNetwork,
+          label: wlLabel,
+          address: wlAddress,
+          totpCode: wlTotp || undefined,
+        },
+      });
+      setWlLabel('');
+      setWlAddress('');
+      setWlTotp('');
+      notify('Whitelisted withdrawal address saved.', 'success');
+      loadSecurity();
+    } catch (err: any) {
+      notify(err?.message || 'Unable to add whitelist address.', 'error');
+    }
+  };
+
+  const handleDeleteWhitelist = async (id: number) => {
+    try {
+      await apiRequest(`/api/account/whitelist/${id}`, { method: 'DELETE' });
+      notify('Whitelist address removed.', 'info');
+      loadSecurity();
+    } catch (err: any) {
+      notify(err?.message || 'Unable to remove whitelist address.', 'error');
+    }
   };
 
   useEffect(() => {
@@ -270,7 +314,7 @@ export function SettingsPage() {
             <div className="space-y-6">
               <h2 className="font-display font-bold text-lg">Account Security</h2>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <button
                   type="button"
                   onClick={() => navigate('/verify-email')}
@@ -294,6 +338,19 @@ export function SettingsPage() {
                     <div className="font-bold text-sm">Two-Factor Auth (2FA)</div>
                     <div className="text-xs text-[#8C929B] mt-0.5">
                       {user?.twoFactorEnabled ? 'Enabled (TOTP)' : 'Not configured'}
+                    </div>
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => navigate('/kyc')}
+                  className="p-4 rounded-2xl bg-[#F5F6F8] dark:bg-[#0B0E11] text-left flex items-start gap-3 hover:border-[#FFD500] border border-transparent"
+                >
+                  <ShieldCheck className="w-5 h-5 text-[#26B784] shrink-0 mt-0.5" />
+                  <div>
+                    <div className="font-bold text-sm">Identity Verification (KYC)</div>
+                    <div className="text-xs text-[#8C929B] mt-0.5 capitalize">
+                      {user?.kycStatus || 'unverified'}
                     </div>
                   </div>
                 </button>
@@ -325,6 +382,87 @@ export function SettingsPage() {
                     Update Password
                   </button>
                 </form>
+              )}
+
+              {isAuthenticated && (
+                <div className="pt-4 border-t border-neutral-100 dark:border-neutral-800 space-y-3">
+                  <h3 className="font-display font-bold text-sm">Withdrawal Address Whitelist</h3>
+                  <form onSubmit={handleAddWhitelist} className="grid grid-cols-1 sm:grid-cols-4 gap-2.5">
+                    <input
+                      type="text"
+                      required
+                      value={wlCurrency}
+                      onChange={(e) => setWlCurrency(e.target.value)}
+                      placeholder="Currency (USDT)"
+                      className="px-3 py-2 rounded-xl bg-[#F5F6F8] dark:bg-[#0B0E11] text-xs"
+                    />
+                    <input
+                      type="text"
+                      required
+                      value={wlNetwork}
+                      onChange={(e) => setWlNetwork(e.target.value)}
+                      placeholder="Network (TRC20)"
+                      className="px-3 py-2 rounded-xl bg-[#F5F6F8] dark:bg-[#0B0E11] text-xs"
+                    />
+                    <input
+                      type="text"
+                      value={wlLabel}
+                      onChange={(e) => setWlLabel(e.target.value)}
+                      placeholder="Label"
+                      className="px-3 py-2 rounded-xl bg-[#F5F6F8] dark:bg-[#0B0E11] text-xs"
+                    />
+                    <input
+                      type="text"
+                      required
+                      minLength={8}
+                      value={wlAddress}
+                      onChange={(e) => setWlAddress(e.target.value)}
+                      placeholder="Destination address"
+                      className="px-3 py-2 rounded-xl bg-[#F5F6F8] dark:bg-[#0B0E11] text-xs sm:col-span-2"
+                    />
+                    {user?.twoFactorEnabled && (
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        maxLength={6}
+                        required
+                        value={wlTotp}
+                        onChange={(e) => setWlTotp(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                        placeholder="2FA Code"
+                        className="px-3 py-2 rounded-xl bg-[#F5F6F8] dark:bg-[#0B0E11] text-xs font-num"
+                      />
+                    )}
+                    <button
+                      type="submit"
+                      className="px-4 py-2 rounded-xl bg-[#FFD500] text-[#080808] font-bold text-xs"
+                    >
+                      Add Address
+                    </button>
+                  </form>
+                  <div className="space-y-2">
+                    {whitelist.map((w) => (
+                      <div
+                        key={w.id}
+                        className="rounded-xl bg-[#F5F6F8] dark:bg-[#0B0E11] p-3 flex items-center justify-between gap-2 text-xs"
+                      >
+                        <div className="min-w-0">
+                          <div className="font-semibold">
+                            {w.currency} ({w.network}) {w.label ? `· ${w.label}` : ''}
+                          </div>
+                          <div className="text-[11px] font-num text-[#8C929B] truncate">{w.address}</div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteWhitelist(w.id)}
+                          className="p-1.5 text-[#F53250] hover:bg-[#F53250]/10 rounded-lg"
+                          aria-label="Remove address"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
               )}
             </div>
           )}

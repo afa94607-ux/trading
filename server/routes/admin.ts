@@ -36,6 +36,7 @@ import {
   userProfiles,
   users,
   withdrawalRecords,
+  kycSubmissions,
 } from '../../src/db/schema.ts';
 import {
   computeTotpCode,
@@ -463,6 +464,7 @@ router.get(
       email: users.email,
       phone: users.phone,
       emailVerified: users.emailVerified,
+      phoneVerified: users.phoneVerified,
       twoFactorEnabled: users.twoFactorEnabled,
       country: users.country,
       role: users.role,
@@ -511,7 +513,7 @@ router.get(
   const [userRow] = await db.select().from(users).where(eq(users.id, userId)).limit(1);
   if (!userRow) return res.status(404).json({ error: 'User not found.' });
 
-  const [profile, wallets, userOrders, userPositions, userDeposits, userWithdrawals, notes, secEvents] =
+  const [profile, wallets, userOrders, userPositions, userDeposits, userWithdrawals, notes, secEvents, kycRows] =
     await Promise.all([
       db.select().from(userProfiles).where(eq(userProfiles.userId, userId)).limit(1),
       db.select().from(practiceWallets).where(eq(practiceWallets.userId, userId)),
@@ -521,12 +523,28 @@ router.get(
       db.select().from(withdrawalRecords).where(eq(withdrawalRecords.userId, userId)).orderBy(desc(withdrawalRecords.createdAt)).limit(50),
       db.select().from(userAdminNotes).where(eq(userAdminNotes.userId, userId)).orderBy(desc(userAdminNotes.createdAt)),
       db.select().from(securityEvents).where(eq(securityEvents.userId, userId)).orderBy(desc(securityEvents.createdAt)).limit(50),
+      db.select().from(kycSubmissions).where(eq(kycSubmissions.userId, userId)).limit(1),
     ]);
 
   const { passwordHash: _pw, twoFactorSecret: _tfa, ...safeUser } = userRow;
+  const kycSub = kycRows[0]
+    ? {
+        country: kycRows[0].country,
+        fullName: kycRows[0].fullName,
+        dateOfBirth: kycRows[0].dateOfBirth,
+        idType: kycRows[0].idType,
+        idNumberMasked: kycRows[0].idNumberMasked,
+        providerName: kycRows[0].providerName,
+        status: kycRows[0].status,
+        reviewNote: kycRows[0].reviewNote,
+        submittedAt: kycRows[0].submittedAt,
+        reviewedAt: kycRows[0].reviewedAt,
+      }
+    : null;
   return res.json({
     user: safeUser,
     profile: profile[0] || null,
+    kycSubmission: kycSub,
     wallets,
     orders: userOrders,
     positions: userPositions,
@@ -545,7 +563,7 @@ router.patch(
   const userId = Number(req.params.id);
   const schema = z.object({
     levelCode: z.string().optional(),
-    kycStatus: z.enum(['unverified', 'pending', 'verified', 'rejected']).optional(),
+    kycStatus: z.enum(['unverified', 'pending', 'verified', 'rejected', 'additional_info_required']).optional(),
     status: z.enum(['active', 'restricted', 'suspended']).optional(),
     reason: z.string().min(2).max(300).optional(),
   });
@@ -567,6 +585,39 @@ router.patch(
     kycStatus: users.kycStatus,
     levelCode: users.levelCode,
   });
+
+  if (parsed.data.kycStatus) {
+    const kycSubmissionStatus =
+      parsed.data.kycStatus === 'verified'
+        ? 'approved'
+        : parsed.data.kycStatus === 'pending'
+        ? 'pending_review'
+        : parsed.data.kycStatus === 'rejected'
+        ? 'rejected'
+        : parsed.data.kycStatus === 'additional_info_required'
+        ? 'additional_info_required'
+        : 'not_submitted';
+    await db
+      .update(kycSubmissions)
+      .set({
+        status: kycSubmissionStatus,
+        reviewerAdminId: req.adminUser!.id,
+        reviewNote: parsed.data.reason || '',
+        reviewedAt: new Date(),
+        updatedAt: new Date(),
+      })
+      .where(eq(kycSubmissions.userId, userId));
+  }
+
+  if (parsed.data.status && parsed.data.status !== prev.status) {
+    await db.insert(securityEvents).values({
+      userId,
+      eventType: `admin_account_${parsed.data.status}`,
+      ipAddress: getClientIp(req),
+      userAgent: 'Admin Panel',
+      metadataJson: JSON.stringify({ reason: parsed.data.reason || '', adminId: req.adminUser!.id }),
+    });
+  }
 
   await recordAdminAudit({
     adminId: req.adminUser!.id,

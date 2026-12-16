@@ -11,11 +11,13 @@ import {
   withdrawalRecords,
   securityEvents,
   sessions,
+  kycSubmissions,
+  withdrawalWhitelistAddresses,
 } from '../../src/db/schema.ts';
 import { requireAuth, getClientIp, type AuthRequest } from '../middleware/auth.ts';
 import { getUserAccountSummary } from '../services/tradingEngine.ts';
 import { addDec, mulDec, subDec, fromFixedInt, toFixedInt } from '../services/decimal.ts';
-import { generateRecordCode } from '../security/crypto.ts';
+import { generateRecordCode, sha256Hex, verifyTotpCode } from '../security/crypto.ts';
 import { maskEmail, logSecurityEvent, logAudit, INITIAL_PRACTICE_USDT } from '../database/users.ts';
 
 const router = Router();
@@ -40,7 +42,9 @@ router.get('/profile', requireAuth, async (req: AuthRequest, res) => {
         maskedEmail: maskEmail(user.email),
         phone: user.phone,
         emailVerified: user.emailVerified,
+        phoneVerified: user.phoneVerified,
         twoFactorEnabled: user.twoFactorEnabled,
+        kycStatus: user.kycStatus,
         country: user.country,
         language: user.language,
         theme: user.theme,
@@ -346,6 +350,217 @@ router.post('/sessions/:id/revoke', requireAuth, async (req: AuthRequest, res) =
   } catch (error) {
     console.error('Revoke session error:', error);
     return res.status(500).json({ error: 'Unable to revoke device session.' });
+  }
+});
+
+// KYC Identity Verification
+router.get('/kyc', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const [user] = await db
+      .select({ kycStatus: users.kycStatus, country: users.country })
+      .from(users)
+      .where(eq(users.id, req.authUser!.id))
+      .limit(1);
+    const [submission] = await db
+      .select()
+      .from(kycSubmissions)
+      .where(eq(kycSubmissions.userId, req.authUser!.id))
+      .limit(1);
+
+    const kycProviderConfigured = Boolean((process.env.KYC_PROVIDER_API_KEY || '').trim());
+    return res.json({
+      kycStatus: user?.kycStatus || 'unverified',
+      kycProviderConfigured,
+      kycProvider: (process.env.KYC_PROVIDER_NAME || '').trim() || 'none',
+      submission: submission
+        ? {
+            country: submission.country,
+            fullName: submission.fullName,
+            dateOfBirth: submission.dateOfBirth,
+            idType: submission.idType,
+            idNumberMasked: submission.idNumberMasked,
+            status: submission.status,
+            reviewNote: submission.reviewNote,
+            submittedAt: submission.submittedAt,
+            reviewedAt: submission.reviewedAt,
+          }
+        : null,
+    });
+  } catch (error) {
+    console.error('Get KYC error:', error);
+    return res.status(500).json({ error: 'Unable to load identity verification status.' });
+  }
+});
+
+const kycSubmitSchema = z.object({
+  country: z.string().trim().min(2).max(64),
+  fullName: z.string().trim().min(2).max(120),
+  dateOfBirth: z.string().trim().min(4).max(32),
+  idType: z.enum(['passport', 'national_id', 'drivers_license']),
+  idNumber: z.string().trim().min(4).max(64),
+  documentFrontRef: z.string().trim().min(2).max(200),
+  selfieRef: z.string().trim().min(2).max(200),
+});
+
+router.post('/kyc', requireAuth, async (req: AuthRequest, res) => {
+  const parsed = kycSubmitSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Please complete all required identity verification fields.' });
+  }
+
+  const { country, fullName, dateOfBirth, idType, idNumber, documentFrontRef, selfieRef } = parsed.data;
+  const cleanId = idNumber.replace(/\s+/g, '');
+  const maskedId =
+    cleanId.length <= 4 ? '****' : `${'*'.repeat(Math.max(2, cleanId.length - 4))}${cleanId.slice(-4)}`;
+  const idHash = sha256Hex(`kyc:${req.authUser!.id}:${cleanId}`);
+  const kycProviderConfigured = Boolean((process.env.KYC_PROVIDER_API_KEY || '').trim());
+  const providerName = (process.env.KYC_PROVIDER_NAME || '').trim() || 'manual_compliance';
+  const now = new Date();
+
+  try {
+    await db
+      .insert(kycSubmissions)
+      .values({
+        userId: req.authUser!.id,
+        country,
+        fullName,
+        dateOfBirth,
+        idType,
+        idNumberMasked: maskedId,
+        idNumberHash: idHash,
+        documentFrontRef: documentFrontRef.slice(0, 200),
+        selfieRef: selfieRef.slice(0, 200),
+        providerName,
+        status: 'pending_review',
+        reviewNote: kycProviderConfigured
+          ? 'Submitted for automated KYC provider verification.'
+          : 'Submitted for compliance review (automated KYC document provider not configured yet).',
+        submittedAt: now,
+        updatedAt: now,
+      })
+      .onConflictDoUpdate({
+        target: kycSubmissions.userId,
+        set: {
+          country,
+          fullName,
+          dateOfBirth,
+          idType,
+          idNumberMasked: maskedId,
+          idNumberHash: idHash,
+          documentFrontRef: documentFrontRef.slice(0, 200),
+          selfieRef: selfieRef.slice(0, 200),
+          providerName,
+          status: 'pending_review',
+          reviewNote: kycProviderConfigured
+            ? 'Submitted for automated KYC provider verification.'
+            : 'Submitted for compliance review (automated KYC document provider not configured yet).',
+          submittedAt: now,
+          updatedAt: now,
+        },
+      });
+
+    await db
+      .update(users)
+      .set({ kycStatus: 'pending', country, updatedAt: now })
+      .where(eq(users.id, req.authUser!.id));
+
+    await logSecurityEvent({
+      userId: req.authUser!.id,
+      eventType: 'kyc_submitted',
+      ipAddress: getClientIp(req),
+      userAgent: req.headers['user-agent'] || 'unknown',
+      metadata: { idType, country, providerName, kycProviderConfigured },
+    });
+
+    return res.status(201).json({
+      kycStatus: 'pending',
+      status: 'pending_review',
+      providerConfigured: kycProviderConfigured,
+      message: kycProviderConfigured
+        ? 'KYC submission received and queued for verification.'
+        : 'KYC details saved as Pending Review. Automated document verification requires an active KYC provider.',
+    });
+  } catch (error) {
+    console.error('Submit KYC error:', error);
+    return res.status(500).json({ error: 'Unable to submit identity verification.' });
+  }
+});
+
+// Withdrawal Address Whitelist
+router.get('/whitelist', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const items = await db
+      .select()
+      .from(withdrawalWhitelistAddresses)
+      .where(eq(withdrawalWhitelistAddresses.userId, req.authUser!.id))
+      .orderBy(desc(withdrawalWhitelistAddresses.createdAt))
+      .limit(50);
+    return res.json({ addresses: items });
+  } catch (error) {
+    console.error('Whitelist list error:', error);
+    return res.status(500).json({ error: 'Unable to load withdrawal address whitelist.' });
+  }
+});
+
+const whitelistSchema = z.object({
+  currency: z.string().trim().min(2).max(16),
+  network: z.string().trim().min(2).max(32),
+  label: z.string().trim().max(60).optional().default(''),
+  address: z.string().trim().min(8).max(160),
+  totpCode: z.string().trim().optional(),
+});
+
+router.post('/whitelist', requireAuth, async (req: AuthRequest, res) => {
+  const parsed = whitelistSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Please provide valid currency, network, and address.' });
+  }
+  try {
+    const [user] = await db.select().from(users).where(eq(users.id, req.authUser!.id)).limit(1);
+    if (user?.twoFactorEnabled && user.twoFactorSecret) {
+      if (!parsed.data.totpCode || !verifyTotpCode(user.twoFactorSecret, parsed.data.totpCode)) {
+        return res.status(403).json({ error: 'Valid 6-digit 2FA code required to add a whitelisted address.' });
+      }
+    }
+    const [created] = await db
+      .insert(withdrawalWhitelistAddresses)
+      .values({
+        userId: req.authUser!.id,
+        currency: parsed.data.currency.toUpperCase(),
+        network: parsed.data.network.toUpperCase(),
+        label: parsed.data.label,
+        address: parsed.data.address,
+      })
+      .returning();
+
+    await logSecurityEvent({
+      userId: req.authUser!.id,
+      eventType: 'whitelist_address_added',
+      ipAddress: getClientIp(req),
+      userAgent: req.headers['user-agent'] || 'unknown',
+      metadata: { currency: created.currency, network: created.network },
+    });
+
+    return res.status(201).json({ address: created });
+  } catch (error) {
+    console.error('Whitelist add error:', error);
+    return res.status(500).json({ error: 'Unable to add whitelist address.' });
+  }
+});
+
+router.delete('/whitelist/:id', requireAuth, async (req: AuthRequest, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    return res.status(400).json({ error: 'Invalid whitelist ID.' });
+  }
+  try {
+    await db
+      .delete(withdrawalWhitelistAddresses)
+      .where(and(eq(withdrawalWhitelistAddresses.id, id), eq(withdrawalWhitelistAddresses.userId, req.authUser!.id)));
+    return res.json({ ok: true });
+  } catch (error) {
+    console.error('Whitelist delete error:', error);
+    return res.status(500).json({ error: 'Unable to remove whitelist address.' });
   }
 });
 

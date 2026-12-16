@@ -22,6 +22,7 @@ export const users = pgTable(
     phone: text('phone'),
     passwordHash: text('password_hash'),
     emailVerified: boolean('email_verified').default(false).notNull(),
+    phoneVerified: boolean('phone_verified').default(false).notNull(),
     twoFactorEnabled: boolean('two_factor_enabled').default(false).notNull(),
     twoFactorSecret: text('two_factor_secret'),
     country: text('country').default('US').notNull(),
@@ -29,8 +30,10 @@ export const users = pgTable(
     theme: text('theme').default('light').notNull(),
     role: text('role').default('trader').notNull(),
     status: text('status').default('active').notNull(), // 'active' | 'restricted' | 'suspended'
-    kycStatus: text('kyc_status').default('unverified').notNull(), // 'unverified' | 'pending' | 'verified' | 'rejected'
+    kycStatus: text('kyc_status').default('unverified').notNull(), // 'unverified' | 'pending' | 'verified' | 'rejected' | 'additional_info_required'
     levelCode: text('level_code').default('VIP0').notNull(),
+    termsAcceptedAt: timestamp('terms_accepted_at'),
+    privacyAcceptedAt: timestamp('privacy_accepted_at'),
     lastLoginAt: timestamp('last_login_at'),
     createdAt: timestamp('created_at').defaultNow().notNull(),
     updatedAt: timestamp('updated_at').defaultNow().notNull(),
@@ -641,6 +644,40 @@ export const userAdminNotes = pgTable('user_admin_notes', {
   userId: integer('user_id').references(() => users.id, { onDelete: 'cascade' }).notNull(),
   adminId: integer('admin_id').references(() => administrators.id, { onDelete: 'set null' }),
   note: text('note').notNull(),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+// 33. Customer KYC Identity Verification Submissions
+export const kycSubmissions = pgTable('kyc_submissions', {
+  id: serial('id').primaryKey(),
+  userId: integer('user_id').references(() => users.id, { onDelete: 'cascade' }).notNull().unique(),
+  country: text('country').notNull(),
+  fullName: text('full_name').notNull(),
+  dateOfBirth: text('date_of_birth').default('').notNull(),
+  idType: text('id_type').default('passport').notNull(),
+  idNumberMasked: text('id_number_masked').notNull(),
+  idNumberHash: text('id_number_hash').notNull(),
+  documentFrontRef: text('document_front_ref').default('').notNull(),
+  documentBackRef: text('document_back_ref').default('').notNull(),
+  selfieRef: text('selfie_ref').default('').notNull(),
+  providerName: text('provider_name').default('manual_compliance').notNull(),
+  providerReference: text('provider_reference').default('').notNull(),
+  status: text('status').default('not_submitted').notNull(), // 'not_submitted' | 'pending_review' | 'approved' | 'rejected' | 'additional_info_required'
+  reviewerAdminId: integer('reviewer_admin_id').references(() => administrators.id, { onDelete: 'set null' }),
+  reviewNote: text('review_note').default('').notNull(),
+  submittedAt: timestamp('submitted_at'),
+  reviewedAt: timestamp('reviewed_at'),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+// 34. Withdrawal Address Whitelist
+export const withdrawalWhitelistAddresses = pgTable('withdrawal_whitelist_addresses', {
+  id: serial('id').primaryKey(),
+  userId: integer('user_id').references(() => users.id, { onDelete: 'cascade' }).notNull(),
+  currency: text('currency').notNull(),
+  network: text('network').notNull(),
+  label: text('label').default('').notNull(),
+  address: text('address').notNull(),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 

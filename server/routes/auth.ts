@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { z } from 'zod';
-import { and, desc, eq, gt, isNull } from 'drizzle-orm';
+import { and, desc, eq, gt, isNull, or } from 'drizzle-orm';
 import { db } from '../../src/db/index.ts';
 import { users, sessions, verificationCodes } from '../../src/db/schema.ts';
 import {
@@ -45,6 +45,41 @@ function recordFailedCodeAttempt(key: string) {
 }
 
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+const REMEMBER_ME_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+const failedLoginAttempts = new Map<string, { count: number; lockedUntil: number }>();
+
+function checkLoginLockout(key: string): number {
+  const entry = failedLoginAttempts.get(key);
+  if (!entry) return 0;
+  if (entry.lockedUntil > Date.now()) {
+    return Math.ceil((entry.lockedUntil - Date.now()) / 1000);
+  }
+  if (entry.lockedUntil > 0 && entry.lockedUntil <= Date.now()) {
+    failedLoginAttempts.delete(key);
+  }
+  return 0;
+}
+
+function recordFailedLogin(key: string) {
+  const entry = failedLoginAttempts.get(key);
+  const nextCount = (entry?.count || 0) + 1;
+  failedLoginAttempts.set(key, {
+    count: nextCount,
+    lockedUntil: nextCount >= 5 ? Date.now() + 15 * 60 * 1000 : 0,
+  });
+}
+
+router.get('/providers', (_req, res) => {
+  const emailStatus = getEmailConfigStatus();
+  res.json({
+    emailConfigured: emailStatus.configured,
+    emailProvider: emailStatus.provider,
+    smsConfigured: Boolean((process.env.SMS_PROVIDER_KEY || '').trim()),
+    googleConfigured: true,
+    kycProviderConfigured: Boolean((process.env.KYC_PROVIDER_API_KEY || '').trim()),
+    kycProvider: (process.env.KYC_PROVIDER_NAME || '').trim() || 'none',
+  });
+});
 
 const requestCodeSchema = z.object({
   target: z.string().trim().min(3).max(160),
@@ -63,9 +98,11 @@ router.post('/request-code', authRateLimit, async (req, res) => {
     const isPhone = !normalizedTarget.includes('@');
     const emailStatus = getEmailConfigStatus();
     if (isPhone && !process.env.SMS_PROVIDER_KEY) {
-      return res.status(400).json({
+      return res.status(503).json({
+        sent: false,
+        providerConfigured: false,
         error:
-          'SMS verification requires an authorized SMS provider configuration. Please use email verification or Google Sign-In.',
+          'SMS verification provider is not configured yet. Please use Email registration or Google Sign-In.',
       });
     }
 
@@ -220,14 +257,16 @@ router.post('/verify-code', authRateLimit, async (req, res) => {
 });
 
 const registerSchema = z.object({
+  method: z.enum(['email', 'phone']).optional().default('email'),
   username: z.string().trim().min(2).max(40).optional().default(''),
-  email: z.string().trim().email().max(160),
+  email: z.string().trim().email().max(160).optional().default(''),
   phone: z.string().trim().max(30).optional().default(''),
   password: z.string().min(8).max(128),
   confirmPassword: z.string().min(8).max(128),
   verificationCode: z.string().trim().optional().default(''),
   country: z.string().trim().min(2).max(64).default('US'),
   acceptTerms: z.boolean(),
+  acceptPrivacy: z.boolean().optional(),
 });
 
 router.post('/register', authRateLimit, async (req, res) => {
@@ -238,14 +277,44 @@ router.post('/register', authRateLimit, async (req, res) => {
     });
   }
 
-  const { username, email, phone, password, confirmPassword, verificationCode, country, acceptTerms } =
-    parsed.data;
+  const {
+    method,
+    username,
+    email,
+    phone,
+    password,
+    confirmPassword,
+    verificationCode,
+    country,
+    acceptTerms,
+    acceptPrivacy,
+  } = parsed.data;
 
-  if (!acceptTerms) {
-    return res.status(400).json({ error: 'You must accept the Terms and Conditions to register.' });
+  if (!acceptTerms || acceptPrivacy === false) {
+    return res.status(400).json({
+      error: 'You must accept both the Terms and Conditions and Privacy Policy to register.',
+    });
+  }
+  if (
+    password.length < 8 ||
+    !/[A-Z]/.test(password) ||
+    !/[a-z]/.test(password) ||
+    !/\d/.test(password)
+  ) {
+    return res.status(400).json({
+      error: 'Password must be at least 8 characters and include uppercase, lowercase, and a number.',
+    });
   }
   if (password !== confirmPassword) {
     return res.status(400).json({ error: 'Passwords do not match.' });
+  }
+  if (method === 'phone' && !process.env.SMS_PROVIDER_KEY) {
+    return res.status(503).json({
+      error: 'SMS verification provider is not configured yet. Please register with Email or Google Sign-In.',
+    });
+  }
+  if (!email) {
+    return res.status(400).json({ error: 'A valid email address is required.' });
   }
 
   const normalizedEmail = email.toLowerCase();
@@ -318,9 +387,12 @@ router.post('/register', authRateLimit, async (req, res) => {
         phone: phone || null,
         passwordHash,
         emailVerified: true,
+        phoneVerified: method === 'phone' && Boolean(process.env.SMS_PROVIDER_KEY),
         country,
         language: 'en',
         theme: 'light',
+        termsAcceptedAt: new Date(),
+        privacyAcceptedAt: new Date(),
         lastLoginAt: new Date(),
       })
       .returning();
@@ -363,7 +435,9 @@ router.post('/register', authRateLimit, async (req, res) => {
         email: created.email,
         phone: created.phone,
         emailVerified: created.emailVerified,
+        phoneVerified: created.phoneVerified,
         twoFactorEnabled: created.twoFactorEnabled,
+        kycStatus: created.kycStatus,
         country: created.country,
         language: created.language,
         theme: created.theme,
@@ -376,45 +450,65 @@ router.post('/register', authRateLimit, async (req, res) => {
 });
 
 const loginSchema = z.object({
-  email: z.string().trim().email(),
+  identifier: z.string().trim().min(3).max(160).optional(),
+  email: z.string().trim().min(3).max(160).optional(),
   password: z.string().min(1).max(128),
   totpCode: z.string().trim().optional(),
+  rememberMe: z.boolean().optional().default(false),
 });
 
 router.post('/login', authRateLimit, async (req, res) => {
   const parsed = loginSchema.safeParse(req.body);
-  if (!parsed.success) {
-    return res.status(400).json({ error: 'Please enter a valid email and password.' });
+  if (!parsed.success || (!parsed.data.identifier && !parsed.data.email)) {
+    return res.status(400).json({ error: 'Please enter a valid email or phone number and password.' });
   }
 
-  const { email, password, totpCode } = parsed.data;
-  const normalizedEmail = email.toLowerCase();
+  const rawIdentifier = (parsed.data.identifier || parsed.data.email || '').trim();
+  const { password, totpCode, rememberMe } = parsed.data;
+  const normalizedIdentifier = rawIdentifier.toLowerCase();
+  const lockRemain = checkLoginLockout(normalizedIdentifier);
+  if (lockRemain > 0) {
+    return res.status(429).json({
+      error: `Too many failed login attempts. Account temporarily locked for ${Math.ceil(lockRemain / 60)} minute(s).`,
+    });
+  }
 
   try {
+    const isEmailInput = normalizedIdentifier.includes('@');
     const found = await db
       .select()
       .from(users)
-      .where(eq(users.email, normalizedEmail))
+      .where(
+        isEmailInput
+          ? eq(users.email, normalizedIdentifier)
+          : or(eq(users.phone, rawIdentifier), eq(users.email, normalizedIdentifier))
+      )
       .limit(1);
 
     const user = found[0];
     if (!user || !user.passwordHash) {
-      return res.status(401).json({ error: 'Invalid email or password.' });
+      recordFailedLogin(normalizedIdentifier);
+      return res.status(401).json({ error: 'Invalid email/phone or password.' });
     }
 
     const valid = await verifyPassword(password, user.passwordHash);
     if (!valid) {
+      recordFailedLogin(normalizedIdentifier);
       await logSecurityEvent({
         userId: user.id,
         eventType: 'login_failed',
         ipAddress: getClientIp(req),
         userAgent: req.headers['user-agent'] || 'unknown',
       });
-      return res.status(401).json({ error: 'Invalid email or password.' });
+      return res.status(401).json({ error: 'Invalid email/phone or password.' });
     }
+    failedLoginAttempts.delete(normalizedIdentifier);
 
     if (user.status !== 'active') {
-      return res.status(403).json({ error: 'This account is currently restricted. Please contact support.' });
+      return res.status(403).json({
+        error: `This account is currently ${user.status}. Please contact Aurex Trading support.`,
+        accountLocked: true,
+      });
     }
     if (!user.emailVerified) {
       return res.status(403).json({
@@ -445,7 +539,7 @@ router.post('/login', authRateLimit, async (req, res) => {
 
     const rawToken = `ax_${generateSecureToken(32)}`;
     const tokenHash = sha256Hex(rawToken);
-    const expiresAt = new Date(Date.now() + SESSION_TTL_MS);
+    const expiresAt = new Date(Date.now() + (rememberMe ? REMEMBER_ME_TTL_MS : SESSION_TTL_MS));
 
     await db.insert(sessions).values({
       userId: user.id,
@@ -472,7 +566,9 @@ router.post('/login', authRateLimit, async (req, res) => {
         email: user.email,
         phone: user.phone,
         emailVerified: user.emailVerified,
+        phoneVerified: user.phoneVerified,
         twoFactorEnabled: user.twoFactorEnabled,
+        kycStatus: user.kycStatus,
         country: user.country,
         language: user.language,
         theme: user.theme,
