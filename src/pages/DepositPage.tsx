@@ -1,25 +1,25 @@
 import React, { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { ArrowLeft, ShieldAlert, ClipboardList, Lock, PlusCircle, Copy, Building2, AlertTriangle } from 'lucide-react';
+import { ArrowLeft, ShieldAlert, ClipboardList, Lock, PlusCircle, Copy, Building2, AlertTriangle, QrCode } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
 import { apiRequest } from '../services/api.ts';
 import { useApp } from '../hooks/useAppContext.tsx';
 
 const DEPOSIT_COUNTRIES = [
-  { code: 'KH', name: 'Cambodia (KHQR / Bakong)' },
-  { code: 'TH', name: 'Thailand' },
-  { code: 'VN', name: 'Vietnam' },
-  { code: 'SG', name: 'Singapore' },
-  { code: 'MY', name: 'Malaysia' },
-  { code: 'US', name: 'United States' },
+  { code: 'KH', name: 'Cambodia (KH)' },
+  { code: 'TH', name: 'Thailand (TH)' },
+  { code: 'VN', name: 'Vietnam (VN)' },
+  { code: 'SG', name: 'Singapore (SG)' },
+  { code: 'MY', name: 'Malaysia (MY)' },
+  { code: 'US', name: 'United States (US)' },
 ];
 
 export function DepositPage() {
   const navigate = useNavigate();
   const { balance, isAuthenticated, user, refreshAccount, notify } = useApp();
-  const [tab, setTab] = useState<'usdt_trc20' | 'local_bank'>('local_bank');
+  const [tab, setTab] = useState<'local_bank' | 'khqr' | 'usdt_trc20'>('local_bank');
   const [country, setCountry] = useState('KH');
-  const [bankCode, setBankCode] = useState('KHQR_BAKONG');
+  const [selectedBankId, setSelectedBankId] = useState<number>(0);
   const [amount, setAmount] = useState('100');
   const [txReference, setTxReference] = useState('');
   const [proofRef, setProofRef] = useState('');
@@ -28,19 +28,26 @@ export function DepositPage() {
   const [pmInfo, setPmInfo] = useState<any>(null);
   const [loading, setLoading] = useState(false);
 
-  const loadData = () => {
+  const loadData = (targetCountry = country) => {
     if (!isAuthenticated) return;
     apiRequest<{ deposits: any[] }>('/api/account/transactions')
       .then((res) => setRecords(res.deposits || []))
       .catch(() => {});
-    apiRequest('/api/account/payment-methods')
-      .then((res) => setPmInfo(res))
+    apiRequest(`/api/account/payment-methods?country=${encodeURIComponent(targetCountry)}`)
+      .then((res: any) => {
+        setPmInfo(res);
+        if (res?.activeLocalBanks?.length > 0) {
+          setSelectedBankId(res.activeLocalBanks[0].id);
+        } else {
+          setSelectedBankId(0);
+        }
+      })
       .catch(() => {});
   };
 
   useEffect(() => {
-    loadData();
-  }, [isAuthenticated]);
+    loadData(country);
+  }, [isAuthenticated, country]);
 
   const handlePracticeTopup = async () => {
     if (!isAuthenticated) {
@@ -54,7 +61,7 @@ export function DepositPage() {
         body: { action: 'topup', amount: Math.max(100, Number(practiceAmount) || 10000) },
       });
       await refreshAccount();
-      loadData();
+      loadData(country);
       notify('Virtual practice credits added to your paper-trading account.', 'success');
     } catch (err: any) {
       notify(err?.message || 'Unable to add practice credits.', 'error');
@@ -62,6 +69,15 @@ export function DepositPage() {
       setLoading(false);
     }
   };
+
+  const activeBanks = pmInfo?.activeLocalBanks || [];
+  const selectedBank = activeBanks.find((b: any) => b.id === selectedBankId) || activeBanks[0] || null;
+  const activeKhqr = pmInfo?.activeKhqr || null;
+  const activeUsdt = pmInfo?.activeUsdtTrc20 || null;
+  const trc20Address = pmInfo?.usdtTrc20Address || activeUsdt?.receivingAddress || null;
+  const trc20Ready = Boolean(trc20Address && (activeUsdt || pmInfo?.usdtTrc20ProviderConnected));
+  const localBankReady = activeBanks.length > 0 || Boolean(pmInfo?.localBankProviderConnected);
+  const khqrReady = Boolean(activeKhqr?.qrImageData) || Boolean(pmInfo?.localBankProviderConnected);
 
   const handleRealDepositSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -75,8 +91,8 @@ export function DepositPage() {
         method: 'POST',
         body: {
           method: tab,
-          country: tab === 'local_bank' ? country : 'GLOBAL',
-          bankCode: tab === 'local_bank' ? bankCode : '',
+          country: tab === 'usdt_trc20' ? 'GLOBAL' : country,
+          bankCode: tab === 'local_bank' && selectedBank ? selectedBank.bankName : tab === 'khqr' ? 'KHQR' : '',
           amount: Number(amount),
           txReference: txReference.trim(),
           proofRef: proofRef.trim(),
@@ -85,28 +101,14 @@ export function DepositPage() {
       });
       setTxReference('');
       setProofRef('');
-      loadData();
-      notify('Deposit submitted for backend verification (Pending).', 'success');
+      loadData(country);
+      notify('Deposit submitted for verification (Pending review).', 'success');
     } catch (err: any) {
       notify(err?.message || 'Unable to submit deposit.', 'error');
     } finally {
       setLoading(false);
     }
   };
-
-  const trc20Cfg = pmInfo?.methods?.find((m: any) => m.methodCode === 'usdt_trc20');
-  const bankCfg = pmInfo?.methods?.find((m: any) => m.methodCode === 'local_bank');
-  const localBankReady = Boolean(pmInfo?.localBankProviderConnected);
-  const trc20Ready = Boolean(pmInfo?.usdtTrc20ProviderConnected && pmInfo?.usdtTrc20Address);
-  const cambodiaBanks = pmInfo?.cambodiaBanks || [
-    { code: 'KHQR_BAKONG', name: 'KHQR / Bakong (NBC)', supportedByProvider: false },
-    { code: 'ABA', name: 'ABA Bank', supportedByProvider: false },
-    { code: 'ACLEDA', name: 'ACLEDA Bank', supportedByProvider: false },
-    { code: 'CANADIA', name: 'Canadia Bank', supportedByProvider: false },
-    { code: 'WING', name: 'Wing Bank', supportedByProvider: false },
-    { code: 'SATHAPANA', name: 'Sathapana Bank', supportedByProvider: false },
-    { code: 'PRINCE', name: 'Prince Bank', supportedByProvider: false },
-  ];
 
   return (
     <div className="w-full max-w-2xl mx-auto px-4 sm:px-6 pt-4 pb-8 space-y-5">
@@ -121,29 +123,25 @@ export function DepositPage() {
           <ArrowLeft className="w-4 h-4" />
         </button>
 
-        <div className="grid grid-cols-2 gap-1 p-1 rounded-2xl bg-neutral-200/70 dark:bg-[#14181F] flex-1 max-w-xs">
-          <button
-            type="button"
-            onClick={() => setTab('local_bank')}
-            className={`py-2 rounded-xl text-xs font-display font-bold transition-colors ${
-              tab === 'local_bank'
-                ? 'bg-white dark:bg-[#080808] text-[#080808] dark:text-[#FFD500] shadow-xs'
-                : 'text-[#8C929B]'
-            }`}
-          >
-            Local Bank
-          </button>
-          <button
-            type="button"
-            onClick={() => setTab('usdt_trc20')}
-            className={`py-2 rounded-xl text-xs font-display font-bold transition-colors ${
-              tab === 'usdt_trc20'
-                ? 'bg-white dark:bg-[#080808] text-[#080808] dark:text-[#FFD500] shadow-xs'
-                : 'text-[#8C929B]'
-            }`}
-          >
-            USDT (TRC20)
-          </button>
+        <div className="grid grid-cols-3 gap-1 p-1 rounded-2xl bg-neutral-200/70 dark:bg-[#14181F] flex-1 max-w-sm">
+          {([
+            { id: 'local_bank', label: 'Local Bank' },
+            { id: 'khqr', label: 'KHQR' },
+            { id: 'usdt_trc20', label: 'USDT TRC20' },
+          ] as const).map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => setTab(item.id)}
+              className={`py-2 rounded-xl text-xs font-display font-bold transition-colors ${
+                tab === item.id
+                  ? 'bg-white dark:bg-[#080808] text-[#080808] dark:text-[#FFD500] shadow-xs'
+                  : 'text-[#8C929B]'
+              }`}
+            >
+              {item.label}
+            </button>
+          ))}
         </div>
 
         <div className="w-10 h-10 rounded-full bg-white dark:bg-[#14181F] border border-neutral-200 dark:border-neutral-800 flex items-center justify-center text-[#8C929B]">
@@ -157,14 +155,12 @@ export function DepositPage() {
         <div className="space-y-1">
           <div className="font-bold">
             {pmInfo?.practiceModeOnly !== false
-              ? 'Real-Money Deposits Disabled (Paper-Trading Mode)'
-              : pmInfo?.sandboxMode
-              ? 'Payment Provider Sandbox Mode Active'
+              ? 'Paper-Trading Mode — Real-Money Custody Not Connected'
               : 'Verified Payment Provider Connected'}
           </div>
           <p className="leading-relaxed">
             {pmInfo?.practiceModeOnly !== false
-              ? 'No real custody wallet address or licensed payment gateway is connected. Do not send real cryptocurrency or bank transfers. Use the Practice Credit Top-Up below to add virtual paper-trading credits.'
+              ? 'Deposits are only credited after verified payment confirmation or authorized administrator review. Never send funds to unconfigured methods; use Practice Credit Top-Up for virtual paper trading.'
               : 'All deposits are verified strictly through the backend payment provider API or authorized reconciliation before crediting.'}
           </p>
         </div>
@@ -186,7 +182,8 @@ export function DepositPage() {
           )}
         </div>
 
-        {tab === 'local_bank' ? (
+        {/* A. LOCAL BANK TRANSFER */}
+        {tab === 'local_bank' && (
           <div className="space-y-4">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
@@ -203,140 +200,140 @@ export function DepositPage() {
                   ))}
                 </select>
               </div>
-              <div>
-                <label className="block text-xs text-[#8C929B] mb-1">Participating Bank / Rail</label>
-                <select
-                  value={bankCode}
-                  onChange={(e) => setBankCode(e.target.value)}
-                  className="w-full px-3.5 py-2.5 rounded-xl bg-[#F5F6F8] dark:bg-[#0B0E11] text-sm font-semibold"
-                >
-                  {country === 'KH' ? (
-                    cambodiaBanks.map((b: any) => (
-                      <option key={b.code} value={b.code}>
-                        {b.name} {b.supportedByProvider ? '(Connected)' : '(Provider Pending)'}
+              {activeBanks.length > 0 && (
+                <div>
+                  <label className="block text-xs text-[#8C929B] mb-1">Select Bank</label>
+                  <select
+                    value={selectedBank?.id || ''}
+                    onChange={(e) => setSelectedBankId(Number(e.target.value))}
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-[#F5F6F8] dark:bg-[#0B0E11] text-sm font-semibold"
+                  >
+                    {activeBanks.map((b: any) => (
+                      <option key={b.id} value={b.id}>
+                        {b.bankName} ({b.accountNumber})
                       </option>
-                    ))
-                  ) : (
-                    <option value="LOCAL_BANK">Local Bank Transfer ({localBankReady ? 'Connected' : 'Provider Pending'})</option>
-                  )}
-                </select>
-              </div>
+                    ))}
+                  </select>
+                </div>
+              )}
             </div>
 
-            {country === 'KH' && (
-              <div className="rounded-2xl bg-[#F5F6F8] dark:bg-[#0B0E11] p-4 space-y-2.5">
-                <div className="flex items-center justify-between text-xs">
-                  <span className="font-bold flex items-center gap-1.5">
+            {selectedBank ? (
+              <div className="rounded-2xl bg-[#F5F6F8] dark:bg-[#0B0E11] p-4 space-y-2.5 text-xs">
+                <div className="flex items-center justify-between">
+                  <span className="font-bold flex items-center gap-1.5 text-sm">
                     <Building2 className="w-4 h-4 text-[#FFD500]" />
-                    Cambodia KHQR / Bakong Participating Banks
+                    {selectedBank.bankName}
                   </span>
-                  <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${localBankReady ? 'bg-[#26B784]/15 text-[#26B784]' : 'bg-amber-500/15 text-amber-600 dark:text-amber-300'}`}>
-                    {localBankReady ? 'Provider Connected' : 'Awaiting Licensed Provider'}
+                  <span className="px-2 py-0.5 rounded-full bg-[#26B784]/15 text-[#26B784] text-[10px] font-bold">
+                    Active
                   </span>
                 </div>
-                <div className="flex flex-wrap gap-1.5">
-                  {cambodiaBanks.map((b: any) => (
-                    <span
-                      key={b.code}
-                      className="px-2.5 py-1 rounded-lg bg-white dark:bg-[#14181F] border border-neutral-200 dark:border-neutral-800 text-[11px] font-medium"
-                    >
-                      {b.name}
-                    </span>
-                  ))}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <div><span className="text-[#8C929B]">Account Holder:</span> <strong>{selectedBank.accountHolderName}</strong></div>
+                  <div><span className="text-[#8C929B]">Account Number:</span> <strong className="font-num">{selectedBank.accountNumber}</strong></div>
+                  {selectedBank.branch && <div><span className="text-[#8C929B]">Branch:</span> <strong>{selectedBank.branch}</strong></div>}
+                  <div><span className="text-[#8C929B]">Limits:</span> <strong className="font-num">{Number(selectedBank.minDeposit)} – {Number(selectedBank.maxDeposit)} USDT</strong></div>
                 </div>
-              </div>
-            )}
-
-            {!localBankReady ? (
-              <div className="rounded-2xl bg-[#F5F6F8] dark:bg-[#0B0E11] border border-dashed border-neutral-300 dark:border-neutral-700 p-4 text-center space-y-2">
-                <Lock className="w-5 h-5 mx-auto text-[#8C929B]" />
-                <div className="text-xs font-semibold">No Fake Bank Account or KHQR Displayed</div>
-                <p className="text-[11px] text-[#8C929B]">
-                  {bankCfg?.instructionsText || 'Cambodia KHQR/Bakong & local bank transfers remain disabled until a licensed payment provider is connected.'}
-                </p>
+                {selectedBank.instructions && <p className="text-[#8C929B] pt-1">{selectedBank.instructions}</p>}
+                {selectedBank.qrImageData && (
+                  <div className="pt-2 flex justify-center">
+                    <img src={selectedBank.qrImageData} alt={selectedBank.bankName} className="w-40 h-40 object-contain rounded-xl bg-white p-2" />
+                  </div>
+                )}
               </div>
             ) : (
-              <form onSubmit={handleRealDepositSubmit} className="space-y-3 pt-2 border-t border-neutral-100 dark:border-neutral-800">
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <input
-                    type="number"
-                    required
-                    min={Number(bankCfg?.minDeposit || 10)}
-                    max={Number(bankCfg?.maxDeposit || 50000)}
-                    value={amount}
-                    onChange={(e) => setAmount(e.target.value)}
-                    placeholder="Deposit amount (USDT)"
-                    className="px-3.5 py-2.5 rounded-xl bg-[#F5F6F8] dark:bg-[#0B0E11] text-sm font-num"
-                  />
-                  <input
-                    type="text"
-                    required
-                    minLength={4}
-                    value={txReference}
-                    onChange={(e) => setTxReference(e.target.value)}
-                    placeholder="Bank / KHQR transaction reference"
-                    className="px-3.5 py-2.5 rounded-xl bg-[#F5F6F8] dark:bg-[#0B0E11] text-sm"
-                  />
-                </div>
-                <input
-                  type="text"
-                  value={proofRef}
-                  onChange={(e) => setProofRef(e.target.value)}
-                  placeholder="Optional payment proof reference"
-                  className="w-full px-3.5 py-2.5 rounded-xl bg-[#F5F6F8] dark:bg-[#0B0E11] text-sm"
-                />
-                <button
-                  type="submit"
-                  disabled={loading}
-                  className="w-full h-11 rounded-xl bg-[#080808] dark:bg-white text-white dark:text-[#080808] font-display font-bold text-xs"
-                >
-                  Submit Bank Deposit for Verification
-                </button>
-              </form>
+              <div className="rounded-2xl bg-[#F5F6F8] dark:bg-[#0B0E11] border border-dashed border-neutral-300 dark:border-neutral-700 p-4 text-center space-y-2">
+                <Lock className="w-5 h-5 mx-auto text-[#8C929B]" />
+                <div className="text-xs font-semibold">No Active Bank Account Configured for {country}</div>
+                <p className="text-[11px] text-[#8C929B]">
+                  Administrators can configure and activate local bank accounts in the Admin Panel under Fund Management → Local Bank Management.
+                </p>
+              </div>
             )}
           </div>
-        ) : (
+        )}
+
+        {/* B. KHQR */}
+        {tab === 'khqr' && (
+          <div className="space-y-4">
+            {activeKhqr ? (
+              <div className="rounded-2xl bg-[#F5F6F8] dark:bg-[#0B0E11] p-4 space-y-3 text-xs text-center">
+                <div className="flex items-center justify-between text-left">
+                  <span className="font-bold flex items-center gap-1.5 text-sm">
+                    <QrCode className="w-4 h-4 text-[#FFD500]" />
+                    KHQR — {activeKhqr.merchantName}
+                  </span>
+                  <span className="px-2 py-0.5 rounded-full bg-[#26B784]/15 text-[#26B784] text-[10px] font-bold">
+                    {activeKhqr.currency}
+                  </span>
+                </div>
+                <div className="flex justify-center">
+                  <img src={activeKhqr.qrImageData} alt="KHQR Payment" className="w-52 h-52 object-contain rounded-2xl bg-white p-2 border border-neutral-200" />
+                </div>
+                {activeKhqr.merchantAccountId && (
+                  <div className="font-num text-[#8C929B]">Account ID: <strong>{activeKhqr.merchantAccountId}</strong></div>
+                )}
+                <div className="font-num text-[#8C929B]">Limits: {Number(activeKhqr.minDeposit)} – {Number(activeKhqr.maxDeposit)} {activeKhqr.currency}</div>
+                {activeKhqr.instructions && <p className="text-[#8C929B]">{activeKhqr.instructions}</p>}
+              </div>
+            ) : (
+              <div className="rounded-2xl bg-[#F5F6F8] dark:bg-[#0B0E11] border border-dashed border-neutral-300 dark:border-neutral-700 p-4 text-center space-y-2">
+                <Lock className="w-5 h-5 mx-auto text-[#8C929B]" />
+                <div className="text-xs font-semibold">KHQR Currently Inactive</div>
+                <p className="text-[11px] text-[#8C929B]">
+                  A genuine KHQR image has not been activated by the administrator yet.
+                </p>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* C. USDT TRC20 */}
+        {tab === 'usdt_trc20' && (
           <div className="space-y-4">
             <div className="grid grid-cols-3 gap-2 text-xs">
               <div className="p-3 rounded-xl bg-[#F5F6F8] dark:bg-[#0B0E11]">
                 <div className="text-[#8C929B]">Network</div>
-                <div className="font-bold mt-0.5">TRON (TRC20)</div>
+                <div className="font-bold mt-0.5">USDT — TRON (TRC20)</div>
               </div>
               <div className="p-3 rounded-xl bg-[#F5F6F8] dark:bg-[#0B0E11]">
-                <div className="text-[#8C929B]">Min Deposit</div>
-                <div className="font-num font-bold mt-0.5">{Number(trc20Cfg?.minDeposit || 10)} USDT</div>
+                <div className="text-[#8C929B]">Min / Max</div>
+                <div className="font-num font-bold mt-0.5">{Number(activeUsdt?.minDeposit || 10)} – {Number(activeUsdt?.maxDeposit || 100000)}</div>
               </div>
               <div className="p-3 rounded-xl bg-[#F5F6F8] dark:bg-[#0B0E11]">
-                <div className="text-[#8C929B]">Confirmations</div>
-                <div className="font-num font-bold mt-0.5">{trc20Cfg?.confirmationsRequired || 19} blocks</div>
+                <div className="text-[#8C929B]">Network Fee</div>
+                <div className="font-num font-bold mt-0.5">{activeUsdt?.networkFee || '1.00 USDT'}</div>
               </div>
             </div>
 
             <div className="rounded-xl bg-amber-500/10 border border-amber-500/30 p-3 flex items-start gap-2 text-[11px] text-amber-700 dark:text-amber-300">
               <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-              <span>Send only <strong>USDT</strong> on the <strong>TRC20</strong> network. Sending other tokens or using another network may result in permanent loss.</span>
+              <span>Send only <strong>USDT</strong> on the <strong>TRON (TRC20)</strong> network. Sending on any other network may result in permanent loss.</span>
             </div>
 
             {!trc20Ready ? (
               <div className="flex flex-col items-center py-4 px-4 rounded-2xl bg-[#F5F6F8] dark:bg-[#0B0E11] border border-dashed border-neutral-300 dark:border-neutral-700 text-center space-y-2.5">
                 <Lock className="w-5 h-5 text-[#8C929B]" />
                 <div className="font-num text-xs text-[#8C929B] max-w-xs">
-                  NO REAL RECEIVING ADDRESS — CUSTODY PROVIDER NOT INTEGRATED
+                  NO REAL RECEIVING ADDRESS — CUSTODY WALLET NOT ACTIVE
                 </div>
-                <p className="text-[11px] text-[#8C929B]">
-                  A QR code and deposit address are displayed only when a verified custody provider supplies a real TRC20 address.
-                </p>
               </div>
             ) : (
               <div className="flex flex-col items-center py-4 px-4 rounded-2xl bg-[#F5F6F8] dark:bg-[#0B0E11] text-center space-y-3">
                 <div className="p-3 bg-white rounded-2xl">
-                  <QRCodeSVG value={pmInfo.usdtTrc20Address} size={148} />
+                  {activeUsdt?.qrImageData ? (
+                    <img src={activeUsdt.qrImageData} alt="USDT TRC20 QR" className="w-36 h-36 object-contain" />
+                  ) : (
+                    <QRCodeSVG value={trc20Address} size={148} />
+                  )}
                 </div>
-                <div className="font-num text-xs font-bold break-all">{pmInfo.usdtTrc20Address}</div>
+                <div className="font-num text-xs font-bold break-all">{trc20Address}</div>
+                {activeUsdt?.instructions && <p className="text-[11px] text-[#8C929B]">{activeUsdt.instructions}</p>}
                 <button
                   type="button"
                   onClick={() => {
-                    navigator.clipboard.writeText(pmInfo.usdtTrc20Address);
+                    navigator.clipboard.writeText(trc20Address);
                     notify('TRC20 deposit address copied.', 'success');
                   }}
                   className="px-5 py-2 rounded-full bg-[#FFD500] text-[#080808] text-xs font-bold inline-flex items-center gap-1.5"
@@ -347,6 +344,47 @@ export function DepositPage() {
               </div>
             )}
           </div>
+        )}
+
+        {/* Deposit Submission Form (shown only when selected method is active) */}
+        {((tab === 'local_bank' && localBankReady) || (tab === 'khqr' && khqrReady) || (tab === 'usdt_trc20' && trc20Ready)) && (
+          <form onSubmit={handleRealDepositSubmit} className="space-y-3 pt-2 border-t border-neutral-100 dark:border-neutral-800">
+            <div className="text-xs font-bold">Submit Transaction Reference for Verification</div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <input
+                type="number"
+                required
+                min={10}
+                value={amount}
+                onChange={(e) => setAmount(e.target.value)}
+                placeholder="Deposit amount (USDT)"
+                className="px-3.5 py-2.5 rounded-xl bg-[#F5F6F8] dark:bg-[#0B0E11] text-sm font-num"
+              />
+              <input
+                type="text"
+                required
+                minLength={4}
+                value={txReference}
+                onChange={(e) => setTxReference(e.target.value)}
+                placeholder={tab === 'usdt_trc20' ? 'TRON TxID / Hash' : 'Bank / KHQR reference ID'}
+                className="px-3.5 py-2.5 rounded-xl bg-[#F5F6F8] dark:bg-[#0B0E11] text-sm"
+              />
+            </div>
+            <input
+              type="text"
+              value={proofRef}
+              onChange={(e) => setProofRef(e.target.value)}
+              placeholder="Optional payment receipt note"
+              className="w-full px-3.5 py-2.5 rounded-xl bg-[#F5F6F8] dark:bg-[#0B0E11] text-sm"
+            />
+            <button
+              type="submit"
+              disabled={loading}
+              className="w-full h-11 rounded-xl bg-[#080808] dark:bg-white text-white dark:text-[#080808] font-display font-bold text-xs"
+            >
+              Submit Deposit for Verification
+            </button>
+          </form>
         )}
 
         {/* Practice Credit Allocation Form (Always Preserved for Paper Trading) */}
@@ -378,7 +416,7 @@ export function DepositPage() {
       {/* Deposit History */}
       <div className="bg-white dark:bg-[#14181F] rounded-3xl p-5 border border-neutral-200/70 dark:border-neutral-800 space-y-3">
         <h2 className="font-display font-bold text-sm">Deposit &amp; Practice Credit Records</h2>
-        <div className="text-[11px] text-[#8C929B]">Statuses: Pending · Processing · Approved · Rejected</div>
+        <div className="text-[11px] text-[#8C929B]">Statuses: Pending · Under Review · Approved · Rejected · Completed</div>
         {records.length === 0 ? (
           <p className="text-xs text-[#8C929B] py-4 text-center">No records yet.</p>
         ) : (

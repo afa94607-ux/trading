@@ -15,6 +15,9 @@ import {
   kycSubmissions,
   withdrawalWhitelistAddresses,
   paymentMethodsConfig,
+  localBankAccounts,
+  khqrConfigs,
+  usdtTrc20Configs,
 } from '../../src/db/schema.ts';
 import { requireAuth, getClientIp, type AuthRequest } from '../middleware/auth.ts';
 import { getUserAccountSummary } from '../services/tradingEngine.ts';
@@ -275,12 +278,31 @@ function getPaymentProviderReadiness() {
   };
 }
 
-router.get('/payment-methods', requireAuth, async (_req: AuthRequest, res) => {
+router.get('/payment-methods', requireAuth, async (req: AuthRequest, res) => {
   try {
+    const countryFilter = String(req.query.country || 'KH').trim().toUpperCase();
     const readiness = getPaymentProviderReadiness();
-    const methods = await db.select().from(paymentMethodsConfig).orderBy(paymentMethodsConfig.id);
+    const [methods, activeBanks, khqrRows, usdtRows] = await Promise.all([
+      db.select().from(paymentMethodsConfig).orderBy(paymentMethodsConfig.id),
+      db
+        .select()
+        .from(localBankAccounts)
+        .where(and(eq(localBankAccounts.status, 'active'), eq(localBankAccounts.countryCode, countryFilter)))
+        .orderBy(localBankAccounts.id),
+      db.select().from(khqrConfigs).where(eq(khqrConfigs.status, 'active')).orderBy(khqrConfigs.id).limit(1),
+      db.select().from(usdtTrc20Configs).where(eq(usdtTrc20Configs.status, 'active')).orderBy(usdtTrc20Configs.id).limit(1),
+    ]);
+
+    const activeKhqr = khqrRows[0] && khqrRows[0].qrImageData ? khqrRows[0] : null;
+    const activeUsdtConfig =
+      usdtRows[0] && /^T[1-9A-HJ-NP-Za-km-z]{33}$/.test(usdtRows[0].receivingAddress) ? usdtRows[0] : null;
+
     return res.json({
       ...readiness,
+      usdtTrc20Address: readiness.usdtTrc20Address || activeUsdtConfig?.receivingAddress || null,
+      activeLocalBanks: activeBanks,
+      activeKhqr,
+      activeUsdtTrc20: activeUsdtConfig,
       cambodiaBanks: CAMBODIA_BANKS.map((b) => ({
         ...b,
         supportedByProvider: readiness.localBankProviderConnected,
@@ -294,16 +316,16 @@ router.get('/payment-methods', requireAuth, async (_req: AuthRequest, res) => {
 });
 
 const depositCreateSchema = z.object({
-  method: z.enum(['local_bank', 'usdt_trc20']),
+  method: z.enum(['local_bank', 'khqr', 'usdt_trc20']),
   country: z.string().trim().min(2).max(64).default('KH'),
-  bankCode: z.string().trim().max(40).optional().default(''),
+  bankCode: z.string().trim().max(80).optional().default(''),
   amount: z.number().positive(),
   txReference: z.string().trim().min(4).max(160),
   proofRef: z.string().trim().max(240).optional().default(''),
   idempotencyKey: z.string().trim().min(8).max(96).optional(),
 });
 
-// Deposit interface endpoint: strictly rejects real-money deposits when no provider is connected
+// Deposit interface endpoint: accepts requests only for active Admin-configured or provider-connected methods
 router.post('/deposits', requireAuth, async (req: AuthRequest, res) => {
   const readiness = getPaymentProviderReadiness();
   const parsed = depositCreateSchema.safeParse(req.body);
@@ -312,31 +334,42 @@ router.post('/deposits', requireAuth, async (req: AuthRequest, res) => {
   }
 
   const { method, country, bankCode, amount, txReference, proofRef, idempotencyKey } = parsed.data;
-  if (method === 'local_bank' && !readiness.localBankProviderConnected) {
-    return res.status(403).json({
-      error:
-        'Real-money Local Bank / KHQR deposits are disabled in paper-trading mode. Connect a licensed payment provider first or use Practice Credit Top-Up.',
-      mode: 'paper_only',
-    });
-  }
-  if (method === 'usdt_trc20' && !readiness.usdtTrc20ProviderConnected) {
-    return res.status(403).json({
-      error:
-        'Real-money USDT TRC20 deposits are disabled in paper-trading mode. No custody wallet is configured yet. Use Practice Credit Top-Up.',
-      mode: 'paper_only',
-    });
-  }
-
   try {
+    const [activeBanks, khqrRows, usdtRows] = await Promise.all([
+      db.select().from(localBankAccounts).where(and(eq(localBankAccounts.status, 'active'), eq(localBankAccounts.countryCode, country.toUpperCase()))),
+      db.select().from(khqrConfigs).where(eq(khqrConfigs.status, 'active')).limit(1),
+      db.select().from(usdtTrc20Configs).where(eq(usdtTrc20Configs.status, 'active')).limit(1),
+    ]);
+
+    const hasActiveBank = activeBanks.length > 0 || readiness.localBankProviderConnected;
+    const hasActiveKhqr = Boolean(khqrRows[0]?.qrImageData) || readiness.localBankProviderConnected;
+    const hasActiveUsdt = Boolean(usdtRows[0]?.receivingAddress) || readiness.usdtTrc20ProviderConnected;
+
+    if (method === 'local_bank' && !hasActiveBank) {
+      return res.status(403).json({
+        error: 'Local Bank deposits are currently inactive for this country. Use Practice Credit Top-Up.',
+        mode: 'paper_only',
+      });
+    }
+    if (method === 'khqr' && !hasActiveKhqr) {
+      return res.status(403).json({
+        error: 'KHQR deposits are currently inactive. Use Practice Credit Top-Up.',
+        mode: 'paper_only',
+      });
+    }
+    if (method === 'usdt_trc20' && !hasActiveUsdt) {
+      return res.status(403).json({
+        error: 'USDT TRC20 deposits are currently inactive. Use Practice Credit Top-Up.',
+        mode: 'paper_only',
+      });
+    }
+
     const [cfg] = await db
       .select()
       .from(paymentMethodsConfig)
-      .where(eq(paymentMethodsConfig.methodCode, method))
+      .where(eq(paymentMethodsConfig.methodCode, method === 'khqr' ? 'local_bank' : method))
       .limit(1);
 
-    if (cfg && !cfg.enabled) {
-      return res.status(403).json({ error: 'This payment method is currently disabled by the administrator.' });
-    }
     const minDep = cfg ? Number(cfg.minDeposit) : 10;
     const maxDep = cfg ? Number(cfg.maxDeposit) : 50000;
     if (amount < minDep || amount > maxDep) {
@@ -359,7 +392,7 @@ router.post('/deposits', requireAuth, async (req: AuthRequest, res) => {
         userId: req.authUser!.id,
         method,
         currency: 'USDT',
-        network: method === 'usdt_trc20' ? 'TRC20' : `BANK-${country.toUpperCase()}`,
+        network: method === 'usdt_trc20' ? 'TRC20' : method === 'khqr' ? 'KHQR' : `BANK-${country.toUpperCase()}`,
         country,
         bankCode,
         proofRef,
@@ -367,7 +400,7 @@ router.post('/deposits', requireAuth, async (req: AuthRequest, res) => {
         amount: amount.toFixed(8),
         referenceNote: txReference,
         status: 'pending',
-        mode: readiness.sandboxMode ? 'sandbox' : 'live_pending_verification',
+        mode: readiness.sandboxMode ? 'sandbox' : 'manual_review_pending',
       })
       .returning();
 

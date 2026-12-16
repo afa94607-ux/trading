@@ -239,6 +239,51 @@ export async function ensurePlatformReferenceData(): Promise<void> {
         ('usdt_trc20', 'USDT Cryptocurrency (TRC20)', 'GLOBAL', FALSE, 'custody_trc20_unconfigured', 10, 100000, 10, 100000, 0.0000, 1.00000000, 19, '["GLOBAL"]', '[]', 'Send only USDT on the TRON (TRC20) network once a verified custody receiving address is configured.')
       ON CONFLICT (method_code) DO NOTHING
     `);
+    await db.execute(sql`
+      CREATE TABLE IF NOT EXISTS local_bank_accounts (
+        id SERIAL PRIMARY KEY,
+        country_code TEXT NOT NULL DEFAULT 'KH',
+        bank_name TEXT NOT NULL,
+        bank_logo_url TEXT NOT NULL DEFAULT '',
+        account_holder_name TEXT NOT NULL,
+        account_number TEXT NOT NULL,
+        branch TEXT NOT NULL DEFAULT '',
+        instructions TEXT NOT NULL DEFAULT '',
+        qr_image_data TEXT NOT NULL DEFAULT '',
+        min_deposit NUMERIC(20, 8) NOT NULL DEFAULT 10.00000000,
+        max_deposit NUMERIC(20, 8) NOT NULL DEFAULT 50000.00000000,
+        status TEXT NOT NULL DEFAULT 'inactive',
+        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+      )
+    `);
+    await db.execute(sql`
+      CREATE TABLE IF NOT EXISTS khqr_configs (
+        id SERIAL PRIMARY KEY,
+        merchant_name TEXT NOT NULL DEFAULT '',
+        merchant_account_id TEXT NOT NULL DEFAULT '',
+        currency TEXT NOT NULL DEFAULT 'USD',
+        qr_image_data TEXT NOT NULL DEFAULT '',
+        instructions TEXT NOT NULL DEFAULT '',
+        min_deposit NUMERIC(20, 8) NOT NULL DEFAULT 10.00000000,
+        max_deposit NUMERIC(20, 8) NOT NULL DEFAULT 50000.00000000,
+        status TEXT NOT NULL DEFAULT 'inactive',
+        updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+      )
+    `);
+    await db.execute(sql`
+      CREATE TABLE IF NOT EXISTS usdt_trc20_configs (
+        id SERIAL PRIMARY KEY,
+        receiving_address TEXT NOT NULL DEFAULT '',
+        qr_image_data TEXT NOT NULL DEFAULT '',
+        min_deposit NUMERIC(20, 8) NOT NULL DEFAULT 10.00000000,
+        max_deposit NUMERIC(20, 8) NOT NULL DEFAULT 100000.00000000,
+        network_fee TEXT NOT NULL DEFAULT '1.00 USDT',
+        instructions TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'inactive',
+        updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+      )
+    `);
   } catch (err) {
     console.error('Auth/KYC schema ensure warning:', err instanceof Error ? err.message : err);
   }

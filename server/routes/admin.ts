@@ -38,6 +38,9 @@ import {
   withdrawalRecords,
   kycSubmissions,
   paymentMethodsConfig,
+  localBankAccounts,
+  khqrConfigs,
+  usdtTrc20Configs,
 } from '../../src/db/schema.ts';
 import { addDec } from '../services/decimal.ts';
 import {
@@ -946,8 +949,322 @@ router.get(
   requireAdminAuth,
   requireAnyPermission(['finance.withdrawals.read', 'finance.reports.read']),
   async (_req, res) => {
-  const rows = await db.select().from(withdrawalRecords).orderBy(desc(withdrawalRecords.createdAt)).limit(200);
+  const rows = await db
+    .select({
+      id: withdrawalRecords.id,
+      recordCode: withdrawalRecords.recordCode,
+      userId: withdrawalRecords.userId,
+      playerEmail: users.email,
+      playerName: userProfiles.displayName,
+      method: withdrawalRecords.method,
+      currency: withdrawalRecords.currency,
+      network: withdrawalRecords.network,
+      country: withdrawalRecords.country,
+      bankCode: withdrawalRecords.bankCode,
+      accountName: withdrawalRecords.accountName,
+      destinationAddress: withdrawalRecords.destinationAddress,
+      amount: withdrawalRecords.amount,
+      feeAmount: withdrawalRecords.feeAmount,
+      netAmount: withdrawalRecords.netAmount,
+      status: withdrawalRecords.status,
+      mode: withdrawalRecords.mode,
+      createdAt: withdrawalRecords.createdAt,
+    })
+    .from(withdrawalRecords)
+    .leftJoin(users, eq(withdrawalRecords.userId, users.id))
+    .leftJoin(userProfiles, eq(withdrawalRecords.userId, userProfiles.userId))
+    .orderBy(desc(withdrawalRecords.createdAt))
+    .limit(200);
   return res.json({ withdrawals: rows });
+});
+
+const IMAGE_DATA_URL_RE = /^(|https:\/\/.+|data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+)$/i;
+
+router.get(
+  '/payment-management',
+  requireAdminAuth,
+  requireAnyPermission(['finance.deposits.read', 'finance.withdrawals.read', 'finance.reports.read', 'settings.platform.read']),
+  async (_req, res) => {
+  const [methods, localBanks, khqrRows, usdtRows] = await Promise.all([
+    db.select().from(paymentMethodsConfig).orderBy(paymentMethodsConfig.id),
+    db.select().from(localBankAccounts).orderBy(localBankAccounts.countryCode, localBankAccounts.id),
+    db.select().from(khqrConfigs).orderBy(khqrConfigs.id).limit(1),
+    db.select().from(usdtTrc20Configs).orderBy(usdtTrc20Configs.id).limit(1),
+  ]);
+  const sandboxMode = process.env.PAYMENT_SANDBOX_MODE === 'true';
+  const localBankProviderConnected =
+    sandboxMode ||
+    Boolean((process.env.KHQR_PROVIDER_API_KEY || '').trim() && (process.env.KHQR_MERCHANT_ACCOUNT || '').trim());
+  const usdtTrc20ProviderConnected =
+    Boolean((process.env.CUSTODY_PROVIDER_API_KEY || '').trim() && /^T[1-9A-HJ-NP-Za-km-z]{33}$/.test((process.env.USDT_TRC20_DEPOSIT_ADDRESS || '').trim()));
+
+  return res.json({
+    paymentMethods: methods,
+    localBanks,
+    khqr: khqrRows[0] || null,
+    usdtTrc20: usdtRows[0] || null,
+    providers: {
+      sandboxMode,
+      localBankProviderConnected,
+      usdtTrc20ProviderConnected,
+    },
+  });
+});
+
+const localBankSchema = z.object({
+  countryCode: z.string().trim().min(2).max(16).default('KH'),
+  bankName: z.string().trim().min(2).max(100),
+  bankLogoUrl: z.string().trim().max(400).optional().default(''),
+  accountHolderName: z.string().trim().min(2).max(120),
+  accountNumber: z.string().trim().min(3).max(80),
+  branch: z.string().trim().max(120).optional().default(''),
+  instructions: z.string().trim().max(600).optional().default(''),
+  qrImageData: z.string().trim().max(3_000_000).optional().default(''),
+  minDeposit: z.number().positive().default(10),
+  maxDeposit: z.number().positive().default(50000),
+  status: z.enum(['active', 'inactive']).default('inactive'),
+});
+
+router.post(
+  '/local-banks',
+  requireAdminAuth,
+  requireAnyPermission(['finance.transactions.review', 'settings.platform.write']),
+  async (req: AdminRequest, res) => {
+  const parsed = localBankSchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'Please complete all required bank fields.' });
+  const d = parsed.data;
+  if (!IMAGE_DATA_URL_RE.test(d.qrImageData)) {
+    return res.status(400).json({ error: 'Invalid QR image format (PNG, JPEG, or WebP required).' });
+  }
+  if (d.minDeposit > d.maxDeposit) {
+    return res.status(400).json({ error: 'Minimum deposit cannot exceed maximum deposit.' });
+  }
+  const [created] = await db
+    .insert(localBankAccounts)
+    .values({
+      countryCode: d.countryCode.toUpperCase(),
+      bankName: d.bankName,
+      bankLogoUrl: d.bankLogoUrl,
+      accountHolderName: d.accountHolderName,
+      accountNumber: d.accountNumber,
+      branch: d.branch,
+      instructions: d.instructions,
+      qrImageData: d.qrImageData,
+      minDeposit: d.minDeposit.toFixed(8),
+      maxDeposit: d.maxDeposit.toFixed(8),
+      status: d.status,
+    })
+    .returning();
+
+  await recordAdminAudit({
+    adminId: req.adminUser!.id,
+    action: 'local_bank.create',
+    resourceType: 'local_bank_accounts',
+    resourceId: String(created.id),
+    newValue: { countryCode: created.countryCode, bankName: created.bankName, status: created.status },
+  });
+  return res.status(201).json({ bank: created });
+});
+
+router.patch(
+  '/local-banks/:id',
+  requireAdminAuth,
+  requireAnyPermission(['finance.transactions.review', 'settings.platform.write']),
+  async (req: AdminRequest, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id)) return res.status(400).json({ error: 'Invalid bank ID.' });
+  const parsed = localBankSchema.partial().safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'Invalid bank update payload.' });
+  const [prev] = await db.select().from(localBankAccounts).where(eq(localBankAccounts.id, id)).limit(1);
+  if (!prev) return res.status(404).json({ error: 'Bank configuration not found.' });
+  const d = parsed.data;
+  if (d.qrImageData !== undefined && !IMAGE_DATA_URL_RE.test(d.qrImageData)) {
+    return res.status(400).json({ error: 'Invalid QR image format.' });
+  }
+  const [updated] = await db
+    .update(localBankAccounts)
+    .set({
+      countryCode: d.countryCode ? d.countryCode.toUpperCase() : prev.countryCode,
+      bankName: d.bankName ?? prev.bankName,
+      bankLogoUrl: d.bankLogoUrl ?? prev.bankLogoUrl,
+      accountHolderName: d.accountHolderName ?? prev.accountHolderName,
+      accountNumber: d.accountNumber ?? prev.accountNumber,
+      branch: d.branch ?? prev.branch,
+      instructions: d.instructions ?? prev.instructions,
+      qrImageData: d.qrImageData ?? prev.qrImageData,
+      minDeposit: d.minDeposit !== undefined ? d.minDeposit.toFixed(8) : prev.minDeposit,
+      maxDeposit: d.maxDeposit !== undefined ? d.maxDeposit.toFixed(8) : prev.maxDeposit,
+      status: d.status ?? prev.status,
+      updatedAt: new Date(),
+    })
+    .where(eq(localBankAccounts.id, id))
+    .returning();
+  await recordAdminAudit({
+    adminId: req.adminUser!.id,
+    action: 'local_bank.update',
+    resourceType: 'local_bank_accounts',
+    resourceId: String(id),
+    previousValue: { status: prev.status, bankName: prev.bankName },
+    newValue: { status: updated.status, bankName: updated.bankName },
+  });
+  return res.json({ bank: updated });
+});
+
+router.delete(
+  '/local-banks/:id',
+  requireAdminAuth,
+  requireAnyPermission(['finance.transactions.review', 'settings.platform.write']),
+  async (req: AdminRequest, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id)) return res.status(400).json({ error: 'Invalid bank ID.' });
+  const [deleted] = await db.delete(localBankAccounts).where(eq(localBankAccounts.id, id)).returning();
+  if (!deleted) return res.status(404).json({ error: 'Bank configuration not found.' });
+  await recordAdminAudit({
+    adminId: req.adminUser!.id,
+    action: 'local_bank.delete',
+    resourceType: 'local_bank_accounts',
+    resourceId: String(id),
+    previousValue: { bankName: deleted.bankName, countryCode: deleted.countryCode },
+  });
+  return res.json({ ok: true });
+});
+
+router.patch(
+  '/khqr',
+  requireAdminAuth,
+  requireAnyPermission(['finance.transactions.review', 'settings.platform.write']),
+  async (req: AdminRequest, res) => {
+  const schema = z.object({
+    merchantName: z.string().trim().min(2).max(120),
+    merchantAccountId: z.string().trim().max(120).optional().default(''),
+    currency: z.enum(['USD', 'KHR']).default('USD'),
+    qrImageData: z.string().trim().max(3_000_000).optional().default(''),
+    instructions: z.string().trim().max(600).optional().default(''),
+    minDeposit: z.number().positive().default(10),
+    maxDeposit: z.number().positive().default(50000),
+    status: z.enum(['active', 'inactive']).default('inactive'),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'Please complete all required KHQR fields.' });
+  const d = parsed.data;
+  if (!IMAGE_DATA_URL_RE.test(d.qrImageData)) {
+    return res.status(400).json({ error: 'Invalid KHQR image format (PNG, JPEG, or WebP required).' });
+  }
+  if (d.status === 'active' && !d.qrImageData) {
+    return res.status(400).json({ error: 'A genuine uploaded KHQR image is required before activating KHQR.' });
+  }
+  const existing = await db.select().from(khqrConfigs).orderBy(khqrConfigs.id).limit(1);
+  let saved;
+  if (existing.length > 0) {
+    const [updated] = await db
+      .update(khqrConfigs)
+      .set({
+        merchantName: d.merchantName,
+        merchantAccountId: d.merchantAccountId,
+        currency: d.currency,
+        qrImageData: d.qrImageData || existing[0].qrImageData,
+        instructions: d.instructions,
+        minDeposit: d.minDeposit.toFixed(8),
+        maxDeposit: d.maxDeposit.toFixed(8),
+        status: d.status,
+        updatedAt: new Date(),
+      })
+      .where(eq(khqrConfigs.id, existing[0].id))
+      .returning();
+    saved = updated;
+  } else {
+    const [created] = await db
+      .insert(khqrConfigs)
+      .values({
+        merchantName: d.merchantName,
+        merchantAccountId: d.merchantAccountId,
+        currency: d.currency,
+        qrImageData: d.qrImageData,
+        instructions: d.instructions,
+        minDeposit: d.minDeposit.toFixed(8),
+        maxDeposit: d.maxDeposit.toFixed(8),
+        status: d.status,
+      })
+      .returning();
+    saved = created;
+  }
+  await recordAdminAudit({
+    adminId: req.adminUser!.id,
+    action: 'khqr.update',
+    resourceType: 'khqr_configs',
+    resourceId: String(saved.id),
+    newValue: { merchantName: saved.merchantName, currency: saved.currency, status: saved.status },
+  });
+  return res.json({ khqr: saved });
+});
+
+router.patch(
+  '/usdt-trc20',
+  requireAdminAuth,
+  requireAnyPermission(['finance.transactions.review', 'settings.platform.write']),
+  async (req: AdminRequest, res) => {
+  const schema = z.object({
+    receivingAddress: z.string().trim().max(120).default(''),
+    qrImageData: z.string().trim().max(3_000_000).optional().default(''),
+    minDeposit: z.number().positive().default(10),
+    maxDeposit: z.number().positive().default(100000),
+    networkFee: z.string().trim().max(60).optional().default('1.00 USDT'),
+    instructions: z.string().trim().max(600).optional().default(''),
+    status: z.enum(['active', 'inactive']).default('inactive'),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'Invalid USDT TRC20 configuration.' });
+  const d = parsed.data;
+  if (d.receivingAddress && !/^T[1-9A-HJ-NP-Za-km-z]{33}$/.test(d.receivingAddress)) {
+    return res.status(400).json({ error: 'Invalid TRON (TRC20) receiving address format.' });
+  }
+  if (d.status === 'active' && !d.receivingAddress) {
+    return res.status(400).json({ error: 'A verified USDT TRC20 receiving address is required before activation.' });
+  }
+  if (!IMAGE_DATA_URL_RE.test(d.qrImageData)) {
+    return res.status(400).json({ error: 'Invalid QR image format.' });
+  }
+  const existing = await db.select().from(usdtTrc20Configs).orderBy(usdtTrc20Configs.id).limit(1);
+  let saved;
+  if (existing.length > 0) {
+    const [updated] = await db
+      .update(usdtTrc20Configs)
+      .set({
+        receivingAddress: d.receivingAddress,
+        qrImageData: d.qrImageData,
+        minDeposit: d.minDeposit.toFixed(8),
+        maxDeposit: d.maxDeposit.toFixed(8),
+        networkFee: d.networkFee,
+        instructions: d.instructions,
+        status: d.status,
+        updatedAt: new Date(),
+      })
+      .where(eq(usdtTrc20Configs.id, existing[0].id))
+      .returning();
+    saved = updated;
+  } else {
+    const [created] = await db
+      .insert(usdtTrc20Configs)
+      .values({
+        receivingAddress: d.receivingAddress,
+        qrImageData: d.qrImageData,
+        minDeposit: d.minDeposit.toFixed(8),
+        maxDeposit: d.maxDeposit.toFixed(8),
+        networkFee: d.networkFee,
+        instructions: d.instructions,
+        status: d.status,
+      })
+      .returning();
+    saved = created;
+  }
+  await recordAdminAudit({
+    adminId: req.adminUser!.id,
+    action: 'usdt_trc20.update',
+    resourceType: 'usdt_trc20_configs',
+    resourceId: String(saved.id),
+    newValue: { receivingAddress: saved.receivingAddress, status: saved.status },
+  });
+  return res.json({ usdtTrc20: saved });
 });
 
 router.get(
@@ -1034,18 +1351,18 @@ router.patch(
   async (req: AdminRequest, res) => {
   const id = Number(req.params.id);
   const status = String(req.body?.status || '');
-  if (!Number.isInteger(id) || !['approved', 'rejected'].includes(status)) {
+  if (!Number.isInteger(id) || !['under_review', 'approved', 'rejected', 'completed'].includes(status)) {
     return res.status(400).json({ error: 'Invalid deposit review request.' });
   }
   try {
     const result = await db.transaction(async (tx) => {
       const [dep] = await tx.select().from(depositRecords).where(eq(depositRecords.id, id)).for('update').limit(1);
       if (!dep) throw new Error('Deposit record not found.');
-      if (dep.status !== 'pending' && dep.status !== 'processing') {
+      if (dep.status === 'approved' || dep.status === 'completed' || dep.status === 'rejected') {
         throw new Error(`Deposit already finalized (${dep.status}).`);
       }
       const [updated] = await tx.update(depositRecords).set({ status }).where(eq(depositRecords.id, id)).returning();
-      if (status === 'approved') {
+      if (status === 'approved' || status === 'completed') {
         const [wallet] = await tx
           .select()
           .from(practiceWallets)
@@ -1062,7 +1379,7 @@ router.patch(
             balanceAfter: nextBal,
             referenceType: 'deposit',
             referenceId: dep.recordCode,
-            description: `Admin approved deposit (${dep.method})`,
+            description: `Admin ${status} deposit (${dep.method})`,
           });
         }
       }

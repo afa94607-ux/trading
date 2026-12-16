@@ -710,6 +710,51 @@ export const paymentMethodsConfig = pgTable('payment_methods_config', {
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });
 
+// 36. Local Bank Accounts (Admin Managed)
+export const localBankAccounts = pgTable('local_bank_accounts', {
+  id: serial('id').primaryKey(),
+  countryCode: text('country_code').default('KH').notNull(),
+  bankName: text('bank_name').notNull(),
+  bankLogoUrl: text('bank_logo_url').default('').notNull(),
+  accountHolderName: text('account_holder_name').notNull(),
+  accountNumber: text('account_number').notNull(),
+  branch: text('branch').default('').notNull(),
+  instructions: text('instructions').default('').notNull(),
+  qrImageData: text('qr_image_data').default('').notNull(),
+  minDeposit: numeric('min_deposit', { precision: 20, scale: 8 }).default('10.00000000').notNull(),
+  maxDeposit: numeric('max_deposit', { precision: 20, scale: 8 }).default('50000.00000000').notNull(),
+  status: text('status').default('inactive').notNull(), // 'active' | 'inactive'
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+// 37. KHQR Configuration (Admin Managed)
+export const khqrConfigs = pgTable('khqr_configs', {
+  id: serial('id').primaryKey(),
+  merchantName: text('merchant_name').default('').notNull(),
+  merchantAccountId: text('merchant_account_id').default('').notNull(),
+  currency: text('currency').default('USD').notNull(),
+  qrImageData: text('qr_image_data').default('').notNull(),
+  instructions: text('instructions').default('').notNull(),
+  minDeposit: numeric('min_deposit', { precision: 20, scale: 8 }).default('10.00000000').notNull(),
+  maxDeposit: numeric('max_deposit', { precision: 20, scale: 8 }).default('50000.00000000').notNull(),
+  status: text('status').default('inactive').notNull(), // 'active' | 'inactive'
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+// 38. USDT TRC20 Configuration (Admin Managed)
+export const usdtTrc20Configs = pgTable('usdt_trc20_configs', {
+  id: serial('id').primaryKey(),
+  receivingAddress: text('receiving_address').default('').notNull(),
+  qrImageData: text('qr_image_data').default('').notNull(),
+  minDeposit: numeric('min_deposit', { precision: 20, scale: 8 }).default('10.00000000').notNull(),
+  maxDeposit: numeric('max_deposit', { precision: 20, scale: 8 }).default('100000.00000000').notNull(),
+  networkFee: text('network_fee').default('1.00 USDT').notNull(),
+  instructions: text('instructions').default('').notNull(),
+  status: text('status').default('inactive').notNull(), // 'active' | 'inactive'
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
 // Drizzle Relations
 export const usersRelations = relations(users, ({ one, many }) => ({
   profile: one(userProfiles, {
